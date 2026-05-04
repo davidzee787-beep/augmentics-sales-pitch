@@ -1,0 +1,2999 @@
+<!doctype html>
+<html lang="en" data-lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <title>Augmentics AI — Engineer Your Growth</title>
+  <meta name="viewport" content="width=1920" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@500;600;700;800&family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=IBM+Plex+Sans+Arabic:wght@300;400;500;600;700&family=Tajawal:wght@400;500;700;800;900&display=swap" rel="stylesheet" />
+  <script>
+/**
+ * <deck-stage> — reusable web component for HTML decks.
+ *
+ * Handles:
+ *  (a) speaker notes — reads <script type="application/json" id="speaker-notes">
+ *      and posts {slideIndexChanged: N} to the parent window on nav.
+ *  (b) keyboard navigation — ←/→, PgUp/PgDn, Space, Home/End, number keys.
+ *  (c) press R to reset to slide 0 (with a tasteful keyboard hint).
+ *  (d) bottom-center overlay showing slide count + hints, fades out on idle.
+ *  (e) auto-scaling — inner canvas is a fixed design size (default 1920×1080)
+ *      scaled with `transform: scale()` to fit the viewport, letterboxed.
+ *      Set the `noscale` attribute to render at authored size (1:1) — the
+ *      PPTX exporter sets this so its DOM capture sees unscaled geometry.
+ *  (f) print — `@media print` lays every slide out as its own page at the
+ *      design size, so the browser's Print → Save as PDF produces a clean
+ *      one-page-per-slide PDF with no extra setup.
+ *
+ * Slides are HIDDEN, not unmounted. Non-active slides stay in the DOM with
+ * `visibility: hidden` + `opacity: 0`, so their state (videos, iframes,
+ * form inputs, React trees) is preserved across navigation.
+ *
+ * Lifecycle event — the component dispatches a `slidechange` CustomEvent on
+ * itself whenever the active slide changes (including the initial mount).
+ * The event bubbles and composes out of shadow DOM, so you can listen on
+ * the <deck-stage> element or on document:
+ *
+ *   document.querySelector('deck-stage').addEventListener('slidechange', (e) => {
+ *     e.detail.index         // new 0-based index
+ *     e.detail.previousIndex // previous index, or -1 on init
+ *     e.detail.total         // total slide count
+ *     e.detail.slide         // the new active slide element
+ *     e.detail.previousSlide // the prior slide element, or null on init
+ *     e.detail.reason        // 'init' | 'keyboard' | 'click' | 'tap' | 'api'
+ *   });
+ *
+ * Persistence: none at the deck level. The host app keeps the current slide
+ * in its own URL (?slide=) and re-delivers it via location.hash on load, so a
+ * bare load with no hash always starts at slide 1.
+ *
+ * Usage:
+ *   <deck-stage width="1920" height="1080">
+ *     <section data-label="Title">...</section>
+ *     <section data-label="Agenda">...</section>
+ *   </deck-stage>
+ *
+ * Slides are the direct element children of <deck-stage>. Each slide is
+ * automatically tagged with:
+ *   - data-screen-label="NN Label"   (1-indexed, for comment flow)
+ *   - data-om-validate="no_overflowing_text,no_overlapping_text,slide_sized_text"
+ */
+
+(() => {
+  const DESIGN_W_DEFAULT = 1920;
+  const DESIGN_H_DEFAULT = 1080;
+  const OVERLAY_HIDE_MS = 1800;
+  const VALIDATE_ATTR = 'no_overflowing_text,no_overlapping_text,slide_sized_text';
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+
+  const stylesheet = `
+    :host {
+      position: fixed;
+      inset: 0;
+      display: block;
+      background: #000;
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif;
+      overflow: hidden;
+    }
+
+    .stage {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .canvas {
+      position: relative;
+      transform-origin: center center;
+      flex-shrink: 0;
+      background: #fff;
+      will-change: transform;
+    }
+
+    /* Slides live in light DOM (via <slot>) so authored CSS still applies.
+       We absolutely position each slotted child to stack them. */
+    ::slotted(*) {
+      position: absolute !important;
+      inset: 0 !important;
+      width: 100% !important;
+      height: 100% !important;
+      box-sizing: border-box !important;
+      overflow: hidden;
+      opacity: 0;
+      pointer-events: none;
+      visibility: hidden;
+    }
+    ::slotted([data-deck-active]) {
+      opacity: 1;
+      pointer-events: auto;
+      visibility: visible;
+    }
+
+    /* Tap zones for mobile — back/forward thirds like Stories.
+       Transparent, no visible UI, don't block the overlay. */
+    .tapzones {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      z-index: 2147482000;
+      pointer-events: none;
+    }
+    .tapzone {
+      flex: 1;
+      pointer-events: auto;
+      -webkit-tap-highlight-color: transparent;
+    }
+    /* Only activate tap zones on coarse pointers (touch devices). */
+    @media (hover: hover) and (pointer: fine) {
+      .tapzones { display: none; }
+    }
+
+    .overlay {
+      position: fixed;
+      left: 50%;
+      bottom: 22px;
+      transform: translate(-50%, 6px) scale(0.92);
+      filter: blur(6px);
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      background: #000;
+      color: #fff;
+      border-radius: 999px;
+      font-size: 12px;
+      font-feature-settings: "tnum" 1;
+      letter-spacing: 0.01em;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 260ms ease, transform 260ms cubic-bezier(.2,.8,.2,1), filter 260ms ease;
+      transform-origin: center bottom;
+      z-index: 2147483000;
+      user-select: none;
+    }
+    .overlay[data-visible] {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translate(-50%, 0) scale(1);
+      filter: blur(0);
+    }
+
+    .btn {
+      appearance: none;
+      -webkit-appearance: none;
+      background: transparent;
+      border: 0;
+      margin: 0;
+      padding: 0;
+      color: inherit;
+      font: inherit;
+      cursor: default;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 28px;
+      min-width: 28px;
+      border-radius: 999px;
+      color: rgba(255,255,255,0.72);
+      transition: background 140ms ease, color 140ms ease;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .btn:hover { background: rgba(255,255,255,0.12); color: #fff; }
+    .btn:active { background: rgba(255,255,255,0.18); }
+    .btn:focus { outline: none; }
+    .btn:focus-visible { outline: none; }
+    .btn::-moz-focus-inner { border: 0; }
+    .btn svg { width: 14px; height: 14px; display: block; }
+    .btn.reset {
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.02em;
+      padding: 0 10px 0 12px;
+      gap: 6px;
+      color: rgba(255,255,255,0.72);
+    }
+    .btn.reset .kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 10px;
+      line-height: 1;
+      color: rgba(255,255,255,0.88);
+      background: rgba(255,255,255,0.12);
+      border-radius: 4px;
+    }
+
+    .count {
+      font-variant-numeric: tabular-nums;
+      color: #fff;
+      font-weight: 500;
+      padding: 0 8px;
+      min-width: 42px;
+      text-align: center;
+      font-size: 12px;
+    }
+    .count .sep { color: rgba(255,255,255,0.45); margin: 0 3px; font-weight: 400; }
+    .count .total { color: rgba(255,255,255,0.55); }
+
+    .divider {
+      width: 1px;
+      height: 14px;
+      background: rgba(255,255,255,0.18);
+      margin: 0 2px;
+    }
+
+    /* ── Print: one page per slide, no chrome ────────────────────────────
+       The screen layout stacks every slide at inset:0 inside a scaled
+       canvas; for print we want them in document flow at the authored
+       design size so the browser paginates one slide per sheet. The
+       @page size is set from the width/height attributes via the inline
+       <style id="deck-stage-print-page"> that connectedCallback injects
+       into <head> (the @page at-rule has no effect inside shadow DOM). */
+    @media print {
+      :host {
+        position: static;
+        inset: auto;
+        background: none;
+        overflow: visible;
+        color: inherit;
+      }
+      .stage { position: static; display: block; }
+      .canvas {
+        transform: none !important;
+        width: auto !important;
+        height: auto !important;
+        background: none;
+        will-change: auto;
+      }
+      ::slotted(*) {
+        position: relative !important;
+        inset: auto !important;
+        width: var(--deck-design-w) !important;
+        height: var(--deck-design-h) !important;
+        box-sizing: border-box !important;
+        opacity: 1 !important;
+        visibility: visible !important;
+        pointer-events: auto;
+        break-after: page;
+        page-break-after: always;
+        break-inside: avoid;
+        overflow: hidden;
+      }
+      ::slotted(*:last-child) {
+        break-after: auto;
+        page-break-after: auto;
+      }
+      .overlay, .tapzones { display: none !important; }
+    }
+  `;
+
+  class DeckStage extends HTMLElement {
+    static get observedAttributes() { return ['width', 'height', 'noscale']; }
+
+    constructor() {
+      super();
+      this._root = this.attachShadow({ mode: 'open' });
+      this._index = 0;
+      this._slides = [];
+      this._notes = [];
+      this._hideTimer = null;
+      this._mouseIdleTimer = null;
+
+      this._onKey = this._onKey.bind(this);
+      this._onResize = this._onResize.bind(this);
+      this._onSlotChange = this._onSlotChange.bind(this);
+      this._onMouseMove = this._onMouseMove.bind(this);
+      this._onTapBack = this._onTapBack.bind(this);
+      this._onTapForward = this._onTapForward.bind(this);
+    }
+
+    get designWidth() {
+      return parseInt(this.getAttribute('width'), 10) || DESIGN_W_DEFAULT;
+    }
+    get designHeight() {
+      return parseInt(this.getAttribute('height'), 10) || DESIGN_H_DEFAULT;
+    }
+
+    connectedCallback() {
+      this._render();
+      this._loadNotes();
+      this._syncPrintPageRule();
+      window.addEventListener('keydown', this._onKey);
+      window.addEventListener('resize', this._onResize);
+      window.addEventListener('mousemove', this._onMouseMove, { passive: true });
+      // Initial collection + layout happens via slotchange, which fires on mount.
+    }
+
+    disconnectedCallback() {
+      window.removeEventListener('keydown', this._onKey);
+      window.removeEventListener('resize', this._onResize);
+      window.removeEventListener('mousemove', this._onMouseMove);
+      if (this._hideTimer) clearTimeout(this._hideTimer);
+      if (this._mouseIdleTimer) clearTimeout(this._mouseIdleTimer);
+    }
+
+    attributeChangedCallback() {
+      if (this._canvas) {
+        this._canvas.style.width = this.designWidth + 'px';
+        this._canvas.style.height = this.designHeight + 'px';
+        this._canvas.style.setProperty('--deck-design-w', this.designWidth + 'px');
+        this._canvas.style.setProperty('--deck-design-h', this.designHeight + 'px');
+        this._fit();
+        this._syncPrintPageRule();
+      }
+    }
+
+    _render() {
+      const style = document.createElement('style');
+      style.textContent = stylesheet;
+
+      const stage = document.createElement('div');
+      stage.className = 'stage';
+
+      const canvas = document.createElement('div');
+      canvas.className = 'canvas';
+      canvas.style.width = this.designWidth + 'px';
+      canvas.style.height = this.designHeight + 'px';
+      canvas.style.setProperty('--deck-design-w', this.designWidth + 'px');
+      canvas.style.setProperty('--deck-design-h', this.designHeight + 'px');
+
+      const slot = document.createElement('slot');
+      slot.addEventListener('slotchange', this._onSlotChange);
+      canvas.appendChild(slot);
+      stage.appendChild(canvas);
+
+      // Tap zones (mobile): left third = back, right third = forward.
+      const tapzones = document.createElement('div');
+      tapzones.className = 'tapzones export-hidden';
+      tapzones.setAttribute('aria-hidden', 'true');
+      tapzones.setAttribute('data-noncommentable', '');
+      const tzBack = document.createElement('div');
+      tzBack.className = 'tapzone tapzone--back';
+      const tzMid = document.createElement('div');
+      tzMid.className = 'tapzone tapzone--mid';
+      tzMid.style.pointerEvents = 'none';
+      const tzFwd = document.createElement('div');
+      tzFwd.className = 'tapzone tapzone--fwd';
+      tzBack.addEventListener('click', this._onTapBack);
+      tzFwd.addEventListener('click', this._onTapForward);
+      tapzones.append(tzBack, tzMid, tzFwd);
+
+      // Overlay: compact, solid black, with clickable controls.
+      const overlay = document.createElement('div');
+      overlay.className = 'overlay export-hidden';
+      overlay.setAttribute('role', 'toolbar');
+      overlay.setAttribute('aria-label', 'Deck controls');
+      overlay.setAttribute('data-noncommentable', '');
+      overlay.innerHTML = `
+        <button class="btn prev" type="button" aria-label="Previous slide" title="Previous (←)">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3L5 8l5 5"/></svg>
+        </button>
+        <span class="count" aria-live="polite"><span class="current">1</span><span class="sep">/</span><span class="total">1</span></span>
+        <button class="btn next" type="button" aria-label="Next slide" title="Next (→)">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3l5 5-5 5"/></svg>
+        </button>
+        <span class="divider"></span>
+        <button class="btn reset" type="button" aria-label="Reset to first slide" title="Reset (R)">Reset<span class="kbd">R</span></button>
+      `;
+
+      overlay.querySelector('.prev').addEventListener('click', () => this._go(this._index - 1, 'click'));
+      overlay.querySelector('.next').addEventListener('click', () => this._go(this._index + 1, 'click'));
+      overlay.querySelector('.reset').addEventListener('click', () => this._go(0, 'click'));
+
+      this._root.append(style, stage, tapzones, overlay);
+      this._canvas = canvas;
+      this._slot = slot;
+      this._overlay = overlay;
+      this._countEl = overlay.querySelector('.current');
+      this._totalEl = overlay.querySelector('.total');
+    }
+
+    /** @page must live in the document stylesheet — it's a no-op inside
+     *  shadow DOM. Inject/update a single <head> style tag so the print
+     *  sheet matches the design size and Save-as-PDF yields one slide per
+     *  page with no margins. */
+    _syncPrintPageRule() {
+      const id = 'deck-stage-print-page';
+      let tag = document.getElementById(id);
+      if (!tag) {
+        tag = document.createElement('style');
+        tag.id = id;
+        document.head.appendChild(tag);
+      }
+      tag.textContent =
+        '@page { size: ' + this.designWidth + 'px ' + this.designHeight + 'px; margin: 0; } ' +
+        '@media print { html, body { margin: 0 !important; padding: 0 !important; background: none !important; overflow: visible !important; height: auto !important; } ' +
+        '* { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }';
+    }
+
+    _onSlotChange() {
+      this._collectSlides();
+      this._restoreIndex();
+      this._applyIndex({ showOverlay: false, broadcast: true, reason: 'init' });
+      this._fit();
+    }
+
+    _collectSlides() {
+      const assigned = this._slot.assignedElements({ flatten: true });
+      this._slides = assigned.filter((el) => {
+        // Skip template/style/script nodes even if someone slots them.
+        const tag = el.tagName;
+        return tag !== 'TEMPLATE' && tag !== 'SCRIPT' && tag !== 'STYLE';
+      });
+
+      this._slides.forEach((slide, i) => {
+        const n = i + 1;
+        // Determine a label for comment flow: prefer explicit data-label,
+        // then an existing data-screen-label, then first heading, else "Slide".
+        let label = slide.getAttribute('data-label');
+        if (!label) {
+          const existing = slide.getAttribute('data-screen-label');
+          if (existing) {
+            // Strip any leading number the author may have included.
+            label = existing.replace(/^\s*\d+\s*/, '').trim() || existing;
+          }
+        }
+        if (!label) {
+          const h = slide.querySelector('h1, h2, h3, [data-title]');
+          if (h) label = (h.textContent || '').trim().slice(0, 40);
+        }
+        if (!label) label = 'Slide';
+        slide.setAttribute('data-screen-label', `${pad2(n)} ${label}`);
+
+        // Validation attribute for comment flow / auto-checks.
+        if (!slide.hasAttribute('data-om-validate')) {
+          slide.setAttribute('data-om-validate', VALIDATE_ATTR);
+        }
+
+        slide.setAttribute('data-deck-slide', String(i));
+      });
+
+      if (this._totalEl) this._totalEl.textContent = String(this._slides.length || 1);
+      if (this._index >= this._slides.length) this._index = Math.max(0, this._slides.length - 1);
+    }
+
+    _loadNotes() {
+      const tag = document.getElementById('speaker-notes');
+      if (!tag) { this._notes = []; return; }
+      try {
+        const parsed = JSON.parse(tag.textContent || '[]');
+        if (Array.isArray(parsed)) this._notes = parsed;
+      } catch (e) {
+        console.warn('[deck-stage] Failed to parse #speaker-notes JSON:', e);
+        this._notes = [];
+      }
+    }
+
+    _restoreIndex() {
+      // The host's ?slide= param is delivered as a #<int> hash (1-indexed) on
+      // the iframe src. No hash → slide 1; the deck itself keeps no position
+      // state across loads.
+      const h = (location.hash || '').match(/^#(\d+)$/);
+      if (h) {
+        const n = parseInt(h[1], 10) - 1;
+        if (n >= 0 && n < this._slides.length) this._index = n;
+      }
+    }
+
+    _applyIndex({ showOverlay = true, broadcast = true, reason = 'init' } = {}) {
+      if (!this._slides.length) return;
+      const prev = this._prevIndex == null ? -1 : this._prevIndex;
+      const curr = this._index;
+      // Keep the iframe's own hash in sync so an in-iframe location.reload()
+      // (reload banner path in viewer-handle.ts) lands on the current slide,
+      // not the stale deep-link hash from initial load.
+      try { history.replaceState(null, '', '#' + (curr + 1)); } catch (e) {}
+      this._slides.forEach((s, i) => {
+        if (i === curr) s.setAttribute('data-deck-active', '');
+        else s.removeAttribute('data-deck-active');
+      });
+      if (this._countEl) this._countEl.textContent = String(curr + 1);
+
+      if (broadcast) {
+        // (1) Legacy: host-window postMessage for speaker-notes renderers.
+        try { window.postMessage({ slideIndexChanged: curr }, '*'); } catch (e) {}
+
+        // (2) In-page CustomEvent on the <deck-stage> element itself.
+        //     Bubbles and composes out of shadow DOM so slide code can listen:
+        //       document.querySelector('deck-stage').addEventListener('slidechange', e => {
+        //         e.detail.index, e.detail.previousIndex, e.detail.total, e.detail.slide, e.detail.reason
+        //       });
+        const detail = {
+          index: curr,
+          previousIndex: prev,
+          total: this._slides.length,
+          slide: this._slides[curr] || null,
+          previousSlide: prev >= 0 ? (this._slides[prev] || null) : null,
+          reason: reason, // 'init' | 'keyboard' | 'click' | 'tap' | 'api'
+        };
+        this.dispatchEvent(new CustomEvent('slidechange', {
+          detail,
+          bubbles: true,
+          composed: true,
+        }));
+      }
+
+      this._prevIndex = curr;
+      if (showOverlay) this._flashOverlay();
+    }
+
+    _flashOverlay() {
+      if (!this._overlay) return;
+      this._overlay.setAttribute('data-visible', '');
+      if (this._hideTimer) clearTimeout(this._hideTimer);
+      this._hideTimer = setTimeout(() => {
+        this._overlay.removeAttribute('data-visible');
+      }, OVERLAY_HIDE_MS);
+    }
+
+    _fit() {
+      if (!this._canvas) return;
+      // PPTX export sets noscale so the DOM capture sees authored-size
+      // geometry — the scaled canvas is in shadow DOM, so the exporter's
+      // resetTransformSelector can't reach .canvas.style.transform directly.
+      if (this.hasAttribute('noscale')) {
+        this._canvas.style.transform = 'none';
+        return;
+      }
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const s = Math.min(vw / this.designWidth, vh / this.designHeight);
+      this._canvas.style.transform = `scale(${s})`;
+    }
+
+    _onResize() { this._fit(); }
+
+    _onMouseMove() {
+      // Keep overlay visible while mouse moves; hide after idle.
+      this._flashOverlay();
+    }
+
+    _onTapBack(e) {
+      e.preventDefault();
+      this._go(this._index - 1, 'tap');
+    }
+
+    _onTapForward(e) {
+      e.preventDefault();
+      this._go(this._index + 1, 'tap');
+    }
+
+    _onKey(e) {
+      // Ignore when the user is typing.
+      const t = e.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const key = e.key;
+      let handled = true;
+
+      if (key === 'ArrowRight' || key === 'PageDown' || key === ' ' || key === 'Spacebar') {
+        this._go(this._index + 1, 'keyboard');
+      } else if (key === 'ArrowLeft' || key === 'PageUp') {
+        this._go(this._index - 1, 'keyboard');
+      } else if (key === 'Home') {
+        this._go(0, 'keyboard');
+      } else if (key === 'End') {
+        this._go(this._slides.length - 1, 'keyboard');
+      } else if (key === 'r' || key === 'R') {
+        this._go(0, 'keyboard');
+      } else if (/^[0-9]$/.test(key)) {
+        // 1..9 jump to that slide; 0 jumps to 10.
+        const n = key === '0' ? 9 : parseInt(key, 10) - 1;
+        if (n < this._slides.length) this._go(n, 'keyboard');
+      } else {
+        handled = false;
+      }
+
+      if (handled) {
+        e.preventDefault();
+        this._flashOverlay();
+      }
+    }
+
+    _go(i, reason = 'api') {
+      if (!this._slides.length) return;
+      const clamped = Math.max(0, Math.min(this._slides.length - 1, i));
+      if (clamped === this._index) {
+        this._flashOverlay();
+        return;
+      }
+      this._index = clamped;
+      this._applyIndex({ showOverlay: true, broadcast: true, reason });
+    }
+
+    // Public API ------------------------------------------------------------
+
+    /** Current slide index (0-based). */
+    get index() { return this._index; }
+    /** Total slide count. */
+    get length() { return this._slides.length; }
+    /** Programmatically navigate. */
+    goTo(i) { this._go(i, 'api'); }
+    next() { this._go(this._index + 1, 'api'); }
+    prev() { this._go(this._index - 1, 'api'); }
+    reset() { this._go(0, 'api'); }
+  }
+
+  if (!customElements.get('deck-stage')) {
+    customElements.define('deck-stage', DeckStage);
+  }
+})();
+
+  </script>
+  <style>
+/* === Augmentics AI deck === */
+
+:root {
+  --navy: #0B2545;
+  --navy-2: #102d54;
+  --blue: #1E40AF;
+  --blue-bright: #2D7FF9;
+  --emerald: #059669;
+  --emerald-soft: #10b981;
+  --amber: #F59E0B;
+
+  /* Light theme */
+  --bg: #FFFFFF;
+  --surface: #F4F7FB;
+  --surface-2: #EAF0F8;
+  --ink: #0F172A;
+  --ink-2: #1e293b;
+  --muted: #64748B;
+  --muted-2: #94a3b8;
+  --line: rgba(15, 23, 42, 0.08);
+  --line-strong: rgba(15, 23, 42, 0.16);
+  --card: #ffffff;
+  --card-shadow: 0 1px 0 rgba(15, 23, 42, 0.04), 0 12px 40px -16px rgba(11, 37, 69, 0.12);
+  --accent: var(--blue-bright);
+  --on-dark-ink: #FFFFFF;
+}
+
+[data-theme="dark"] {
+  --bg: #060B1A;
+  --surface: #0B142A;
+  --surface-2: #111d3a;
+  --ink: #F1F5FB;
+  --ink-2: #d8e1ee;
+  --muted: #94a3b8;
+  --muted-2: #64748B;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.18);
+  --card: #0E1A35;
+  --card-shadow: 0 1px 0 rgba(255, 255, 255, 0.04), 0 12px 40px -12px rgba(0, 0, 0, 0.6);
+  --accent: #4F9CFF;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: 'DM Sans', system-ui, sans-serif;
+  font-feature-settings: "ss01", "cv11";
+  transition: background 0.3s ease, color 0.3s ease;
+  overflow: hidden;
+  height: 100vh;
+}
+
+[data-lang="ar"] body,
+[data-lang="ar"] .slide {
+  font-family: 'IBM Plex Sans Arabic', 'Tajawal', system-ui, sans-serif;
+}
+
+[data-lang="ar"] .slide {
+  direction: rtl;
+}
+
+/* === Top bar === */
+.topbar {
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  z-index: 1000;
+  padding: 14px 24px 0;
+  pointer-events: none;
+}
+.topbar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 8px 14px 8px 16px;
+  box-shadow: var(--card-shadow);
+  backdrop-filter: blur(14px);
+  pointer-events: auto;
+  max-width: 480px;
+  margin: 0 auto;
+}
+.brand-mini {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--blue-bright);
+}
+.brand-mark { width: 18px; height: 18px; }
+.brand-mini-text {
+  font-family: 'Syne', sans-serif;
+  font-weight: 700;
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  color: var(--ink);
+}
+.brand-mini-ai {
+  margin-left: 4px;
+  color: var(--blue-bright);
+}
+.topbar-controls { display: flex; align-items: center; gap: 8px; }
+.seg {
+  display: flex;
+  background: var(--surface);
+  border-radius: 999px;
+  padding: 3px;
+  border: 1px solid var(--line);
+}
+.seg-btn {
+  font-family: 'DM Sans', sans-serif;
+  font-weight: 600;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: 0.2s;
+}
+.seg-btn[data-lang-btn="ar"] { font-family: 'IBM Plex Sans Arabic', sans-serif; }
+.seg-btn.active {
+  background: var(--ink);
+  color: var(--bg);
+}
+.theme-toggle {
+  width: 32px; height: 32px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  color: var(--ink);
+  position: relative;
+  overflow: hidden;
+}
+.theme-icon {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  transition: 0.4s cubic-bezier(.2,.7,.2,1);
+}
+.theme-icon svg { width: 16px; height: 16px; }
+[data-theme="light"] .theme-icon-sun { transform: translateY(0); opacity: 1; }
+[data-theme="light"] .theme-icon-moon { transform: translateY(-100%); opacity: 0; }
+[data-theme="dark"] .theme-icon-sun { transform: translateY(100%); opacity: 0; }
+[data-theme="dark"] .theme-icon-moon { transform: translateY(0); opacity: 1; }
+
+/* === Slide skeleton === */
+.slide {
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  position: relative;
+  overflow: hidden;
+  padding: 80px 100px;
+  display: flex;
+  flex-direction: column;
+}
+
+.slide.dark-slide {
+  --bg: #060B1A;
+  --surface: #0B142A;
+  --surface-2: #111d3a;
+  --ink: #F1F5FB;
+  --ink-2: #d8e1ee;
+  --muted: #94a3b8;
+  --line: rgba(255, 255, 255, 0.1);
+  --line-strong: rgba(255, 255, 255, 0.18);
+  --card: #0E1A35;
+  background: var(--bg);
+  color: var(--ink);
+}
+
+/* slide chrome */
+.slide-chrome {
+  position: absolute;
+  top: 56px; left: 100px; right: 100px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  color: var(--muted);
+  text-transform: uppercase;
+  z-index: 2;
+}
+[data-lang="ar"] .slide-chrome { font-family: 'IBM Plex Sans Arabic', monospace; letter-spacing: 0; }
+.slide-chrome .dot {
+  display: inline-block;
+  width: 6px; height: 6px; border-radius: 50%;
+  background: var(--blue-bright);
+  margin: 0 8px;
+  vertical-align: middle;
+}
+.slide-num { color: var(--ink); font-weight: 600; }
+.slide-foot {
+  position: absolute;
+  bottom: 56px; left: 100px; right: 100px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  color: var(--muted);
+  text-transform: uppercase;
+  z-index: 2;
+}
+[data-lang="ar"] .slide-foot { font-family: 'IBM Plex Sans Arabic', monospace; letter-spacing: 0; }
+
+/* triangle motif */
+.triangle-motif {
+  position: absolute;
+  pointer-events: none;
+  opacity: 0.05;
+  color: var(--blue-bright);
+}
+[data-theme="dark"] .triangle-motif,
+.dark-slide .triangle-motif { opacity: 0.12; }
+
+/* === Typography helpers === */
+.eyebrow {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--blue-bright);
+}
+[data-lang="ar"] .eyebrow {
+  font-family: 'IBM Plex Sans Arabic', sans-serif;
+  letter-spacing: 0.05em;
+}
+
+.h-display {
+  font-family: 'Syne', sans-serif;
+  font-weight: 700;
+  font-size: 92px;
+  line-height: 0.98;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+  margin: 0;
+  text-wrap: balance;
+}
+.h-mega {
+  font-family: 'Syne', sans-serif;
+  font-weight: 800;
+  font-size: 144px;
+  line-height: 0.92;
+  letter-spacing: -0.035em;
+  color: var(--ink);
+  margin: 0;
+}
+.h-1 {
+  font-family: 'Syne', sans-serif;
+  font-weight: 700;
+  font-size: 64px;
+  line-height: 1.02;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  margin: 0;
+  text-wrap: balance;
+}
+.h-2 {
+  font-family: 'Syne', sans-serif;
+  font-weight: 600;
+  font-size: 40px;
+  line-height: 1.1;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  margin: 0;
+}
+.h-3 {
+  font-family: 'Syne', sans-serif;
+  font-weight: 600;
+  font-size: 26px;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  margin: 0;
+}
+.body-lg {
+  font-family: 'DM Sans', sans-serif;
+  font-size: 24px;
+  line-height: 1.45;
+  color: var(--ink-2);
+  font-weight: 400;
+  text-wrap: pretty;
+}
+.body {
+  font-family: 'DM Sans', sans-serif;
+  font-size: 20px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  font-weight: 400;
+  text-wrap: pretty;
+}
+.body-sm {
+  font-family: 'DM Sans', sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--blue-bright) 12%, transparent);
+  color: var(--blue-bright);
+  font-family: 'DM Sans', sans-serif;
+  font-weight: 600;
+  font-size: 13px;
+  letter-spacing: 0.04em;
+}
+
+[data-lang="ar"] .h-display,
+[data-lang="ar"] .h-mega,
+[data-lang="ar"] .h-1,
+[data-lang="ar"] .h-2,
+[data-lang="ar"] .h-3 {
+  font-family: 'Tajawal', 'IBM Plex Sans Arabic', sans-serif;
+  letter-spacing: 0;
+  font-weight: 800;
+}
+[data-lang="ar"] .h-display { font-size: 78px; line-height: 1.15; }
+[data-lang="ar"] .h-mega { font-size: 120px; line-height: 1.05; }
+[data-lang="ar"] .h-1 { font-size: 56px; line-height: 1.2; font-weight: 700; }
+[data-lang="ar"] .h-2 { font-size: 36px; line-height: 1.25; font-weight: 700; }
+[data-lang="ar"] .h-3 { font-size: 24px; line-height: 1.3; }
+[data-lang="ar"] .body-lg, [data-lang="ar"] .body { font-family: 'IBM Plex Sans Arabic', sans-serif; }
+
+.accent { color: var(--blue-bright); }
+.accent-emerald { color: var(--emerald); }
+.text-muted { color: var(--muted); }
+
+/* === Slide-specific layouts === */
+
+/* Cover */
+.cover {
+  background:
+    radial-gradient(1200px 800px at 100% 0%, rgba(45, 127, 249, 0.18), transparent 60%),
+    radial-gradient(900px 600px at 0% 100%, rgba(30, 64, 175, 0.18), transparent 60%),
+    var(--bg);
+  display: grid;
+  grid-template-columns: 1.3fr 1fr;
+  gap: 80px;
+  align-items: center;
+  padding: 100px;
+}
+.cover-left { display: flex; flex-direction: column; gap: 40px; max-width: 900px; }
+.cover-logo {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.cover-logo .mark {
+  width: 76px; height: 76px;
+  display: grid; place-items: center;
+}
+.cover-logo .mark svg { width: 100%; height: 100%; }
+.cover-logo .mark { position: relative; }
+.cover-logo .mark-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.cover-logo .mark-img.dark { display: none; }
+[data-theme="dark"] .cover-logo .mark-img.light,
+.dark-slide .cover-logo .mark-img.light { display: none; }
+[data-theme="dark"] .cover-logo .mark-img.dark,
+.dark-slide .cover-logo .mark-img.dark { display: block; }
+
+.cover-logo-hero {
+  width: 520px;
+  height: 520px;
+  object-fit: contain;
+  position: relative;
+  z-index: 2;
+  filter: drop-shadow(0 30px 80px rgba(45, 127, 249, 0.35));
+}
+[data-theme="light"] .cover-logo-hero { content: url("data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjAwIDI0MCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KICA8IS0tIE91dGVyIHRoaWNrIEEgZnJhbWUgLSBsZWZ0IGxlZyAtLT4KICA8cG9seWdvbiBwb2ludHM9IjEwMCwxMCA4MiwxMCAxMCwxNjAgMzIsMTYwIiBmaWxsPSIjMEIyNTQ1Ii8+CiAgPCEtLSBPdXRlciB0aGljayBBIGZyYW1lIC0gcmlnaHQgbGVnIC0tPgogIDxwb2x5Z29uIHBvaW50cz0iMTAwLDEwIDExOCwxMCAxOTAsMTYwIDE2OCwxNjAiIGZpbGw9IiMwQjI1NDUiLz4KICA8IS0tIEJvdHRvbSBob3Jpem9udGFsIGNyb3NzYmFyIC0tPgogIDxyZWN0IHg9IjEwIiB5PSIxNTAiIHdpZHRoPSIxODAiIGhlaWdodD0iMTQiIGZpbGw9IiMwQjI1NDUiLz4KICA8IS0tIEJsdWUgaW5uZXIgdHJpYW5nbGUgLS0+CiAgPHBvbHlnb24gcG9pbnRzPSIxMDAsNTIgMTU4LDE0OCA0MiwxNDgiIGZpbGw9IiMyNTYzRUIiLz4KICA8IS0tIFdoaXRlIHVwd2FyZCBjaGV2cm9uIGluc2lkZSBibHVlIC0tPgogIDxwb2x5Z29uIHBvaW50cz0iMTAwLDcwIDE0MCwxMzAgMTI2LDEzMCAxMDAsOTggNzQsMTMwIDYwLDEzMCIgZmlsbD0id2hpdGUiLz4KICA8IS0tIFdoaXRlIGdhcCBiZXR3ZWVuIGNyb3NzYmFyIGFuZCBibHVlICh0aGUgY3Jvc3NiYXIgb2YgdGhlIEEpIC0tPgogIDxyZWN0IHg9IjMyIiB5PSIxNDAiIHdpZHRoPSIxMzYiIGhlaWdodD0iMTAiIGZpbGw9IndoaXRlIi8+CiAgPCEtLSBBVUdNRU5USUNTIHRleHQgLS0+CiAgPHRleHQgeD0iMjIiIHk9IjE5NiIgZm9udC1mYW1pbHk9IkFyaWFsLEhlbHZldGljYSxzYW5zLXNlcmlmIiBmb250LXNpemU9IjE1LjUiIGxldHRlci1zcGFjaW5nPSIyLjUiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwQjI1NDUiPkFVR01FTlRJQ1M8L3RleHQ+CiAgPCEtLSBBSSB0ZXh0IC0tPgogIDx0ZXh0IHg9IjE2MyIgeT0iMTk2IiBmb250LWZhbWlseT0iQXJpYWwsSGVsdmV0aWNhLHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTUuNSIgbGV0dGVyLXNwYWNpbmc9IjIiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMyNTYzRUIiPkFJPC90ZXh0Pgo8L3N2Zz4="); }
+.cover-logo .wordmark {
+  font-family: 'Syne', sans-serif;
+  font-weight: 700;
+  font-size: 30px;
+  letter-spacing: 0.18em;
+  color: var(--ink);
+}
+.cover-logo .wordmark .ai { color: var(--blue-bright); margin-left: 8px; }
+[data-lang="ar"] .cover-logo .wordmark { font-family: 'Tajawal', sans-serif; letter-spacing: 0.04em; }
+[data-lang="ar"] .cover-logo .wordmark .ai { margin-left: 0; margin-right: 8px; }
+
+.cover-meta {
+  display: flex;
+  gap: 60px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+}
+.cover-meta-item .label {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+[data-lang="ar"] .cover-meta-item .label { font-family: 'IBM Plex Sans Arabic', sans-serif; letter-spacing: 0; }
+.cover-meta-item .value {
+  font-family: 'Syne', sans-serif;
+  font-weight: 600;
+  font-size: 20px;
+  color: var(--ink);
+}
+[data-lang="ar"] .cover-meta-item .value { font-family: 'Tajawal', sans-serif; }
+
+.cover-visual {
+  position: relative;
+  height: 100%;
+  display: grid;
+  place-items: center;
+}
+.cover-visual .ring {
+  position: absolute;
+  border-radius: 50%;
+  border: 1px solid var(--line-strong);
+  pointer-events: none;
+}
+.cover-visual .ring.r1 { width: 580px; height: 580px; }
+.cover-visual .ring.r2 { width: 760px; height: 760px; opacity: 0.5;}
+.cover-visual .ring.r3 { width: 940px; height: 940px; opacity: 0.25;}
+.cover-visual .triangle-glow {
+  width: 440px; height: 440px;
+  position: relative;
+  z-index: 2;
+  filter: drop-shadow(0 30px 80px rgba(45, 127, 249, 0.4));
+}
+.cover-visual .floating-tag {
+  position: absolute;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 12px 18px;
+  font-family: 'DM Sans', sans-serif;
+  font-size: 14px;
+  color: var(--ink);
+  display: flex; gap: 10px; align-items: center;
+  box-shadow: var(--card-shadow);
+  z-index: 3;
+}
+.cover-visual .floating-tag .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--emerald); }
+.cover-visual .ftag-1 { top: 18%; right: 6%; }
+.cover-visual .ftag-2 { bottom: 22%; left: 0%; }
+.cover-visual .ftag-3 { top: 60%; right: 0%; }
+[data-lang="ar"] .cover-visual .ftag-1 { right: auto; left: 6%; }
+[data-lang="ar"] .cover-visual .ftag-2 { left: auto; right: 0%; }
+[data-lang="ar"] .cover-visual .ftag-3 { right: auto; left: 0%; }
+[data-lang="ar"] .cover-visual .floating-tag { font-family: 'IBM Plex Sans Arabic', sans-serif; }
+
+/* Reality check */
+.reality {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr;
+  gap: 80px;
+  align-items: center;
+  padding: 120px 100px;
+}
+.reality-list { display: flex; flex-direction: column; gap: 0; }
+.reality-list .item {
+  display: grid;
+  grid-template-columns: 60px 1fr;
+  gap: 24px;
+  padding: 20px 0;
+  border-top: 1px solid var(--line);
+  align-items: start;
+}
+.reality-list .item:last-child { border-bottom: 1px solid var(--line); }
+.reality-list .num {
+  font-family: 'Syne', sans-serif;
+  font-weight: 700;
+  font-size: 22px;
+  color: var(--blue-bright);
+}
+.reality-list .label { font-family: 'Syne', sans-serif; font-weight: 600; font-size: 22px; color: var(--ink); margin-bottom: 4px; }
+[data-lang="ar"] .reality-list .label { font-family: 'Tajawal', sans-serif; font-size: 24px; }
+.reality-list .desc { font-size: 17px; color: var(--muted); line-height: 1.5; }
+
+/* Who we are — stats */
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 1px;
+  background: var(--line);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  margin: 40px 0;
+}
+.stat-cell {
+  background: var(--bg);
+  padding: 36px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.stat-cell .stat-num {
+  font-family: 'Syne', sans-serif;
+  font-weight: 800;
+  font-size: 86px;
+  line-height: 0.9;
+  color: var(--ink);
+  letter-spacing: -0.03em;
+}
+.stat-cell .stat-num .plus { color: var(--blue-bright); }
+.stat-cell .stat-label {
+  font-family: 'DM Sans', sans-serif;
+  font-size: 16px;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+[data-lang="ar"] .stat-cell .stat-label { font-family: 'IBM Plex Sans Arabic', sans-serif; }
+
+/* How we work — phases */
+.phases {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 24px;
+  margin-top: 50px;
+}
+.phase {
+  position: relative;
+  padding: 32px 28px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 360px;
+}
+.phase .step-num {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  letter-spacing: 0.18em;
+  color: var(--muted);
+}
+.phase .step-title {
+  font-family: 'Syne', sans-serif;
+  font-weight: 700;
+  font-size: 36px;
+  color: var(--ink);
+}
+[data-lang="ar"] .phase .step-title { font-family: 'Tajawal', sans-serif; }
+.phase .step-desc { color: var(--ink-2); font-size: 16px; line-height: 1.5; }
+.phase .triangle-mark {
+  width: 30px; height: 30px;
+  color: var(--blue-bright);
+  margin-bottom: 8px;
+}
+.phase.featured {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+.phase.featured .step-num,
+.phase.featured .step-title,
+.phase.featured .step-desc { color: var(--bg); }
+.phase.featured .step-num { color: var(--blue-bright); }
+
+/* Industry slide layout */
+.industry {
+  display: grid;
+  grid-template-columns: 1fr 1.1fr;
+  gap: 64px;
+  padding: 100px;
+  align-items: stretch;
+}
+.industry-left {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+.industry-hero {
+  display: flex; align-items: center; gap: 14px;
+}
+.industry-hero .icon-box {
+  width: 56px; height: 56px;
+  border-radius: 14px;
+  display: grid; place-items: center;
+  background: color-mix(in srgb, var(--blue-bright) 12%, transparent);
+  color: var(--blue-bright);
+}
+.industry-hero .icon-box svg { width: 30px; height: 30px; }
+.industry-hero .industry-name {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 13px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+[data-lang="ar"] .industry-hero .industry-name { font-family: 'IBM Plex Sans Arabic', sans-serif; letter-spacing: 0.05em; }
+
+.problem-block {
+  background: var(--surface);
+  border-radius: 18px;
+  padding: 28px 32px;
+  border: 1px solid var(--line);
+}
+.problem-block h4 {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 14px;
+}
+[data-lang="ar"] .problem-block h4 { font-family: 'IBM Plex Sans Arabic', sans-serif; letter-spacing: 0.05em; }
+.problem-block ul {
+  margin: 0; padding: 0; list-style: none;
+  display: flex; flex-direction: column; gap: 12px;
+}
+.problem-block li {
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  padding-left: 18px;
+  position: relative;
+}
+[data-lang="ar"] .problem-block li { padding-left: 0; padding-right: 18px; }
+.problem-block li::before {
+  content: '';
+  position: absolute;
+  left: 0; top: 9px;
+  width: 6px; height: 6px;
+  background: var(--blue-bright);
+  border-radius: 50%;
+}
+[data-lang="ar"] .problem-block li::before { left: auto; right: 0; }
+.problem-block li b { color: var(--ink); font-weight: 700; }
+
+.solutions {
+  display: flex; flex-direction: column;
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--card);
+  overflow: hidden;
+}
+.solutions h4 {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0;
+  padding: 20px 24px 14px;
+  border-bottom: 1px solid var(--line);
+}
+[data-lang="ar"] .solutions h4 { font-family: 'IBM Plex Sans Arabic', sans-serif; letter-spacing: 0.05em; }
+.solutions .sol {
+  display: grid;
+  grid-template-columns: 36px 1fr;
+  gap: 16px;
+  padding: 16px 24px;
+  border-top: 1px solid var(--line);
+  align-items: start;
+}
+.solutions .sol:first-of-type { border-top: 0; }
+.solutions .sol .num {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  color: var(--blue-bright);
+  font-weight: 600;
+  padding-top: 4px;
+}
+.solutions .sol .sol-title {
+  font-family: 'Syne', sans-serif;
+  font-weight: 600;
+  font-size: 17px;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+[data-lang="ar"] .solutions .sol .sol-title { font-family: 'Tajawal', sans-serif; font-size: 18px; }
+.solutions .sol .sol-desc { font-size: 14px; color: var(--muted); line-height: 1.45; }
+
+.impact {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+}
+.impact-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 22px 22px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.impact-card .impact-num {
+  font-family: 'Syne', sans-serif;
+  font-weight: 700;
+  font-size: 44px;
+  line-height: 1;
+  color: var(--emerald);
+  letter-spacing: -0.02em;
+}
+.impact-card .impact-label {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+[data-lang="ar"] .impact-card .impact-label { font-family: 'IBM Plex Sans Arabic', sans-serif; }
+
+.usecase {
+  background: linear-gradient(135deg, var(--ink) 0%, var(--navy) 100%);
+  color: var(--bg);
+  border-radius: 20px;
+  padding: 28px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  position: relative;
+  overflow: hidden;
+}
+.usecase::after {
+  content: '';
+  position: absolute;
+  top: -40px; right: -40px;
+  width: 200px; height: 200px;
+  background: radial-gradient(circle, rgba(45,127,249,0.4) 0%, transparent 70%);
+}
+.usecase .uc-tag {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--blue-bright);
+}
+[data-lang="ar"] .usecase .uc-tag { font-family: 'IBM Plex Sans Arabic', sans-serif; letter-spacing: 0.05em; }
+.usecase .uc-title {
+  font-family: 'Syne', sans-serif;
+  font-weight: 600;
+  font-size: 22px;
+  color: #fff;
+}
+[data-lang="ar"] .usecase .uc-title { font-family: 'Tajawal', sans-serif; }
+.usecase .uc-body { font-size: 15px; line-height: 1.55; color: rgba(255,255,255,0.78); }
+.usecase .uc-result {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--emerald);
+  color: #fff;
+  border-radius: 10px;
+  font-family: 'Syne', sans-serif;
+  font-weight: 700;
+  font-size: 17px;
+  width: fit-content;
+}
+[data-lang="ar"] .usecase .uc-result { font-family: 'Tajawal', sans-serif; }
+
+/* Comparison table */
+.compare {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0;
+  border-radius: 22px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  margin-top: 40px;
+}
+.compare-col { padding: 32px 36px; }
+.compare-col.bad { background: var(--surface); }
+.compare-col.good {
+  background: var(--ink);
+  color: var(--bg);
+}
+.compare-col h4 {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  margin: 0 0 24px;
+}
+[data-lang="ar"] .compare-col h4 { font-family: 'IBM Plex Sans Arabic', sans-serif; letter-spacing: 0.05em; }
+.compare-col.bad h4 { color: var(--muted); }
+.compare-col.good h4 { color: var(--blue-bright); }
+.compare-col h5 {
+  font-family: 'Syne', sans-serif;
+  font-weight: 600;
+  font-size: 28px;
+  margin: 0 0 24px;
+}
+[data-lang="ar"] .compare-col h5 { font-family: 'Tajawal', sans-serif; }
+.compare-col.bad h5 { color: var(--ink); }
+.compare-col.good h5 { color: var(--bg); }
+.compare-col ul { margin: 0; padding: 0; list-style: none; }
+.compare-col li {
+  padding: 14px 0;
+  border-top: 1px solid;
+  font-size: 17px;
+  display: flex; align-items: center; gap: 12px;
+}
+.compare-col.bad li { border-color: var(--line); color: var(--muted); }
+.compare-col.good li { border-color: rgba(255,255,255,0.1); color: var(--bg); }
+.compare-col li:first-child { border-top: 0; }
+.compare-col li svg { flex-shrink: 0; }
+
+/* Roadmap */
+.roadmap {
+  margin-top: 40px;
+  position: relative;
+}
+.roadmap-track {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 20px;
+}
+.roadmap-track::before {
+  content: '';
+  position: absolute;
+  top: 14px; left: 5%; right: 5%;
+  height: 2px;
+  background: linear-gradient(90deg, var(--blue-bright), var(--emerald));
+  z-index: 0;
+}
+.phase-pill {
+  position: relative;
+  padding-top: 44px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.phase-pill::before {
+  content: '';
+  position: absolute;
+  top: 8px; left: 50%;
+  transform: translateX(-50%);
+  width: 14px; height: 14px;
+  background: var(--bg);
+  border: 2px solid var(--blue-bright);
+  border-radius: 50%;
+  z-index: 1;
+}
+.phase-pill.last::before { border-color: var(--emerald); background: var(--emerald); }
+.phase-pill .pp-time {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+[data-lang="ar"] .phase-pill .pp-time { font-family: 'IBM Plex Sans Arabic', sans-serif; letter-spacing: 0.05em; }
+.phase-pill .pp-title {
+  font-family: 'Syne', sans-serif;
+  font-weight: 700;
+  font-size: 22px;
+  color: var(--ink);
+}
+[data-lang="ar"] .phase-pill .pp-title { font-family: 'Tajawal', sans-serif; }
+.phase-pill .pp-desc { font-size: 14px; color: var(--muted); line-height: 1.45; }
+
+/* ROI snapshot */
+.roi-grid {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 60px;
+  margin-top: 40px;
+  align-items: center;
+}
+.roi-stats { display: flex; flex-direction: column; gap: 24px; }
+.roi-row {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  gap: 24px;
+  align-items: baseline;
+  padding: 18px 0;
+  border-top: 1px solid var(--line);
+}
+.roi-row:last-child { border-bottom: 1px solid var(--line); }
+.roi-row .num {
+  font-family: 'Syne', sans-serif;
+  font-weight: 800;
+  font-size: 64px;
+  line-height: 0.95;
+  letter-spacing: -0.03em;
+  color: var(--blue-bright);
+}
+.roi-row .lbl { font-size: 18px; color: var(--ink-2); line-height: 1.4; }
+[data-lang="ar"] .roi-row .lbl { font-family: 'IBM Plex Sans Arabic', sans-serif; }
+
+.dial {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+}
+
+/* Quote slide */
+.quote-slide {
+  background: var(--ink);
+  color: var(--bg);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 100px 120px;
+  position: relative;
+}
+.quote-slide::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(900px 600px at 0% 100%, rgba(45,127,249,0.18), transparent 60%),
+    radial-gradient(900px 600px at 100% 0%, rgba(30,64,175,0.2), transparent 60%);
+}
+.quote-slide > * { position: relative; z-index: 1; }
+.quote-slide .quote-mark {
+  font-family: 'Syne', sans-serif;
+  font-size: 220px;
+  color: var(--blue-bright);
+  line-height: 0.6;
+  margin-bottom: -40px;
+}
+.quote-slide .quote-text {
+  font-family: 'Syne', sans-serif;
+  font-weight: 600;
+  font-size: 64px;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  color: var(--bg);
+  max-width: 1400px;
+  text-wrap: balance;
+}
+[data-lang="ar"] .quote-slide .quote-text { font-family: 'Tajawal', sans-serif; font-size: 56px; line-height: 1.4; }
+.quote-slide .quote-after {
+  margin-top: 60px;
+  font-size: 22px;
+  color: rgba(255,255,255,0.7);
+  max-width: 1100px;
+  line-height: 1.5;
+}
+[data-lang="ar"] .quote-slide .quote-after { font-family: 'IBM Plex Sans Arabic', sans-serif; }
+.quote-slide .quote-after strong { color: #fff; }
+
+/* CTA slide */
+.cta-slide {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 80px;
+  align-items: center;
+  padding: 100px;
+}
+.cta-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  padding: 40px;
+  box-shadow: var(--card-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.cta-card .cta-row {
+  display: flex; align-items: center; gap: 16px;
+  padding: 14px 18px;
+  background: var(--surface);
+  border-radius: 12px;
+  font-family: 'DM Sans', sans-serif;
+  font-size: 18px;
+  color: var(--ink);
+}
+[data-lang="ar"] .cta-card .cta-row { font-family: 'IBM Plex Sans Arabic', sans-serif; }
+.cta-card .cta-row .icn {
+  width: 36px; height: 36px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--blue-bright) 14%, transparent);
+  color: var(--blue-bright);
+  display: grid; place-items: center;
+}
+.cta-card .cta-row .icn svg { width: 18px; height: 18px; }
+.cta-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 18px 28px;
+  background: var(--ink);
+  color: var(--bg);
+  border-radius: 14px;
+  font-family: 'Syne', sans-serif;
+  font-weight: 600;
+  font-size: 20px;
+  width: fit-content;
+  margin-top: 8px;
+}
+[data-lang="ar"] .cta-button { font-family: 'Tajawal', sans-serif; }
+
+/* Slide-specific tints */
+.slide-tint-light {
+  background:
+    radial-gradient(1100px 700px at 100% 100%, color-mix(in srgb, var(--blue-bright) 10%, transparent), transparent 60%),
+    var(--bg);
+}
+.slide-tint-surface { background: var(--surface); }
+
+/* Header band */
+.slide-head {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  margin-bottom: 36px;
+}
+.slide-head .eyebrow-row {
+  display: flex; align-items: center; gap: 14px;
+}
+[data-lang="ar"] .slide-head { align-items: flex-start; }
+
+/* Two col layout for several slides */
+.cols-2 {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 80px;
+  align-items: center;
+}
+
+.note {
+  font-family: 'DM Sans', sans-serif;
+  font-style: italic;
+  font-size: 14px;
+  color: var(--muted);
+  margin-top: 24px;
+}
+[data-lang="ar"] .note { font-family: 'IBM Plex Sans Arabic', sans-serif; }
+
+/* === Kuwait Moment === */
+.kuwait-grid {
+  display: grid;
+  grid-template-columns: 1.6fr 1fr;
+  gap: 40px;
+  align-items: stretch;
+  margin-top: 12px;
+}
+.kuwait-pillars {
+  margin: 0;
+  grid-template-columns: repeat(2, 1fr);
+}
+.kuwait-pillars .stat-cell { padding: 28px 24px; }
+.kuwait-pillars .stat-cell .stat-num { font-size: 60px; }
+.kuwait-bullets {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 28px 30px;
+  background: var(--surface);
+  border-radius: 18px;
+  border: 1px solid var(--line);
+}
+.kuwait-bullets .kb-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+[data-lang="ar"] .kuwait-bullets .kb-row { font-family: 'IBM Plex Sans Arabic', sans-serif; }
+.kuwait-bullets .kb-row svg {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  color: var(--blue-bright);
+  margin-top: 2px;
+}
+.quote-out {
+  margin-top: 28px;
+  padding: 22px 28px;
+  background: linear-gradient(135deg, var(--ink), var(--navy));
+  color: #fff;
+  border-radius: 16px;
+  font-family: 'Syne', sans-serif;
+  font-weight: 500;
+  font-size: 19px;
+  line-height: 1.4;
+  max-width: 1300px;
+  text-wrap: balance;
+}
+[data-lang="ar"] .quote-out { font-family: 'Tajawal', sans-serif; font-size: 20px; line-height: 1.6; }
+
+/* === Who pillars === */
+.who-pillars {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 0;
+  margin-top: 32px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.who-pillar {
+  padding: 28px 22px;
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+[data-lang="ar"] .who-pillar { border-right: 0; border-left: 1px solid var(--line); }
+.who-pillar:last-child { border-right: 0; }
+[data-lang="ar"] .who-pillar:last-child { border-left: 0; }
+.who-num {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  letter-spacing: 0.18em;
+  color: var(--blue-bright);
+}
+[data-lang="ar"] .who-num { font-family: 'IBM Plex Sans Arabic', sans-serif; letter-spacing: 0.05em; }
+.who-title {
+  font-family: 'Syne', sans-serif;
+  font-weight: 700;
+  font-size: 22px;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+[data-lang="ar"] .who-title { font-family: 'Tajawal', sans-serif; font-size: 24px; }
+.who-desc { font-size: 14px; color: var(--muted); line-height: 1.5; }
+
+/* === Industry context block === */
+.context-block {
+  padding: 18px 22px;
+  background: color-mix(in srgb, var(--blue-bright) 6%, transparent);
+  border-radius: 14px;
+  border-left: 3px solid var(--blue-bright);
+}
+[data-lang="ar"] .context-block { border-left: 0; border-right: 3px solid var(--blue-bright); }
+.ctx-tag {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--blue-bright);
+  margin-bottom: 8px;
+}
+[data-lang="ar"] .ctx-tag { font-family: 'IBM Plex Sans Arabic', sans-serif; letter-spacing: 0.05em; }
+.ctx-body { font-size: 14px; line-height: 1.55; color: var(--ink-2); }
+[data-lang="ar"] .ctx-body { font-family: 'IBM Plex Sans Arabic', sans-serif; font-size: 15px; }
+
+.impact-h {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 14px;
+}
+[data-lang="ar"] .impact-h { font-family: 'IBM Plex Sans Arabic', sans-serif; letter-spacing: 0.05em; }
+
+/* tighten industry spacing */
+.industry { padding: 90px 90px; gap: 56px; }
+.industry-left { gap: 22px; }
+.industry-hero .icon-box { width: 50px; height: 50px; }
+.industry-hero .icon-box svg { width: 26px; height: 26px; }
+.industry .h-2 { font-size: 36px; }
+.solutions .sol { padding: 13px 22px; }
+.solutions .sol .sol-title { font-size: 16px; }
+.solutions .sol .sol-desc { font-size: 13px; }
+.problem-block { padding: 22px 26px; }
+.problem-block li { font-size: 15px; }
+.impact-card { padding: 18px; }
+.impact-card .impact-num { font-size: 38px; }
+
+/* === Impact side card === */
+.impact-side {
+  padding: 36px;
+  background: linear-gradient(135deg, var(--ink), var(--navy));
+  border-radius: 22px;
+  color: #fff;
+  position: relative;
+  overflow: hidden;
+}
+.impact-side::before {
+  content: '';
+  position: absolute;
+  top: -60px; right: -60px;
+  width: 240px; height: 240px;
+  background: radial-gradient(circle, rgba(45,127,249,0.5), transparent 70%);
+}
+.impact-side-h {
+  font-family: 'Syne', sans-serif;
+  font-weight: 700;
+  font-size: 36px;
+  line-height: 1.1;
+  margin-top: 22px;
+  position: relative;
+  z-index: 1;
+  text-wrap: balance;
+}
+[data-lang="ar"] .impact-side-h { font-family: 'Tajawal', sans-serif; font-size: 32px; line-height: 1.3; }
+.impact-side-d {
+  font-size: 16px;
+  color: rgba(255,255,255,0.78);
+  margin-top: 14px;
+  position: relative;
+  z-index: 1;
+  line-height: 1.5;
+}
+[data-lang="ar"] .impact-side-d { font-family: 'IBM Plex Sans Arabic', sans-serif; }
+
+/* CTA polish */
+.cta-slide .h-display { font-size: 96px; margin-top: 20px; }
+[data-lang="ar"] .cta-slide .h-display { font-size: 78px; }
+.cta-slide .tagline {
+  margin-top: 32px;
+  font-family: 'Syne', sans-serif;
+  font-weight: 600;
+  font-size: 22px;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+[data-lang="ar"] .cta-slide .tagline { font-family: 'Tajawal', sans-serif; }
+.cta-card .cta-h {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+[data-lang="ar"] .cta-card .cta-h { font-family: 'IBM Plex Sans Arabic', sans-serif; letter-spacing: 0.05em; }
+
+/* compare cleanup — remove the old h5 since we no longer render it */
+.compare-col h4 { margin-bottom: 18px; }
+
+/* Hide deck-stage scaling indicator details on print */
+@media print {
+  .topbar { display: none; }
+}
+
+/* Subtle slide entrance */
+deck-stage > section {
+  animation: slidefade 0.4s ease;
+}
+@keyframes slidefade {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+
+  </style>
+</head>
+<body>
+  <div class="topbar" id="topbar">
+    <div class="topbar-inner">
+      <div class="brand-mini">
+        <svg viewBox="0 0 100 100" class="brand-mark" aria-hidden="true">
+          <polygon points="50,18 86,82 14,82" fill="currentColor"/>
+          <polygon points="50,42 72,82 28,82" fill="var(--bg)"/>
+          <polygon points="50,52 64,82 36,82" fill="currentColor"/>
+        </svg>
+        <span class="brand-mini-text">AUGMENTICS<span class="brand-mini-ai">AI</span></span>
+      </div>
+      <div class="topbar-controls">
+        <div class="seg" role="tablist" aria-label="Language">
+          <button data-lang-btn="en" class="seg-btn active" type="button">EN</button>
+          <button data-lang-btn="ar" class="seg-btn" type="button">&#1593;&#1585;&#1576;&#1610;</button>
+        </div>
+        <button class="theme-toggle" id="themeToggle" type="button" aria-label="Toggle theme">
+          <span class="theme-icon theme-icon-sun" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+          </span>
+          <span class="theme-icon theme-icon-moon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <deck-stage></deck-stage>
+
+  <script type="application/json" id="speaker-notes">["Cover slide. Welcome the room, name the prospect, and set the tone: this is a conversation about engineering growth, not a software demo.",
+    "Open with the systems-not-people frame. Five quiet killers in every business. The point: every prospect in the room recognizes at least three of these.",
+    "Who we are in 30 seconds. Custom AI engineering, six industries, outcome-led. Emphasize: we don't sell software, we engineer outcomes.",
+    "Walk through the four phases. Reassure: short pilots, ROI proof, then scale. No long contracts.",
+    "Restaurants: no-shows, missed calls, labor.",
+    "Clinics: the most underserved by good software.",
+    "Healthcare at scale: documentation, navigation, compliance.",
+    "Manufacturing: downtime is the profit killer.",
+    "Logistics: 5–20% cost reduction is a McKinsey number.",
+    "Real estate: speed-to-lead.",
+    "Why us, not SaaS. Read the comparison column out loud.",
+    "Roadmap: 30–90 days to live ROI.",
+    "ROI ranges. Conservative on purpose.",
+    "Final thought. Read the quote slowly.",
+    "Close with the calendar link."]</script>
+
+  <script src="https://unpkg.com/react@18.3.1/umd/react.development.js" crossorigin="anonymous"></script>
+  <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" crossorigin="anonymous"></script>
+  <script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" crossorigin="anonymous"></script>
+
+  <script type="text/babel">
+// Bilingual Kuwait Edition content
+const CONTENT = {
+  en: {
+    dir: 'ltr',
+    common: { slide: 'Slide', of: 'of', problem: 'The problem', context: 'Kuwait market context', build: 'What we build for you', impact: 'What\u2019s possible', industry: 'Industry', footer: 'AUGMENTICS AI · KUWAIT EDITION · VISION 2035' },
+    cover: {
+      eyebrow: 'AUGMENTICS AI · KUWAIT EDITION · 2026',
+      title: 'Engineer Your Growth\nwith Intelligent\nAI Automation',
+      sub: 'Built for Kuwait\u2019s new economy. Aligned with Vision 2035.',
+      meta: [
+        { label: 'PREPARED BY', value: 'Augmentics AI' },
+        { label: 'DATE', value: '2026' },
+        { label: 'CLIENT', value: '[Client Name]' },
+      ],
+      tags: ['Arabic + English · Live', 'Vision 2035 Aligned', 'Custom AI Engineering'],
+    },
+    s2: {
+      eyebrow: '01 · The Kuwait moment',
+      title: 'Kuwait is rewriting its economy.\nAre your operations ready?',
+      lede: 'Vision 2035 isn\u2019t a slogan \u2014 it\u2019s a USD 124+ billion infrastructure and reform program reshaping every major sector in the country.',
+      pillars: [
+        { n: '$124B+', l: 'Infrastructure & reform pipeline under Vision 2035' },
+        { n: '$10B', l: 'Annual healthcare budget · $56M ring-fenced for digital' },
+        { n: '69%', l: 'Targeted growth in private-sector employment' },
+        { n: '300', l: 'Active mega-projects worth $115B in the V2035 portfolio' },
+      ],
+      bullets: [
+        'Mubarak Al-Kabeer Port · Silk City · South Saad Al-Abdullah',
+        'New foreign-investment laws and modernized 10\u201315-year residencies',
+        'Anti-land-monopoly law redirecting capital from speculation to production',
+      ],
+      out: 'In a market growing this fast, the businesses that win won\u2019t be the ones with the most people \u2014 they\u2019ll be the ones whose people are doing the most valuable work.',
+    },
+    s3: {
+      eyebrow: '02 · The 30-second reality check',
+      title: 'Your business is leaking money\nin places you can\u2019t see.',
+      intro: 'Across every Kuwait industry, the same five quiet killers keep showing up:',
+      items: [
+        { t: 'Missed calls & slow responses', d: 'Customers move to competitors within minutes.' },
+        { t: 'Repetitive admin work', d: 'Hours that should serve customers, going to spreadsheets.' },
+        { t: 'No-shows & bad scheduling', d: 'Empty seats, slots, trucks, and chairs.' },
+        { t: 'Data trapped in WhatsApp & PDFs', d: 'Invisible to the people making decisions.' },
+        { t: 'Reactive operations', d: 'Fixing problems after they cost money instead of preventing them.' },
+      ],
+      kicker: 'You don\u2019t have a people problem. You have a',
+      kicker2: 'systems problem.',
+      out: 'In 2026, the businesses winning are letting AI run the systems so their people can focus on what humans do best.',
+    },
+    s4: {
+      eyebrow: '03 · Who we are',
+      title: 'We engineer outcomes,\nnot software.',
+      lede: 'Augmentics AI builds custom AI automation that streamlines operations, surfaces hidden insights, and scales efficiency \u2014 without forcing you to rebuild your business.',
+      pillars: [
+        { t: 'Custom-built', d: 'Not off-the-shelf SaaS. Engineered for your operations.' },
+        { t: 'Industry-specific', d: 'Built for how Kuwait actually operates.' },
+        { t: 'Integrated', d: 'Plugs into the tools you already use.' },
+        { t: 'Measurable', d: 'Every workflow tied to a number on your P&L.' },
+        { t: 'Vision 2035 aligned', d: 'Modern, digital-first, future-ready.' },
+      ],
+      foot: 'We don\u2019t sell software. We engineer outcomes.',
+    },
+    s5: {
+      eyebrow: '04 · How we work',
+      title: 'A 4-step engagement\nbuilt around your bottom line.',
+      phases: [
+        { num: '01', t: 'Diagnose', d: 'We map your operations, find where time and money leak, and rank fixes by ROI.' },
+        { num: '02', t: 'Design', d: 'We build a custom AI workflow tailored to your stack \u2014 your CRM, your tools, your data.' },
+        { num: '03', t: 'Deploy', d: 'Pilot in one team or location. Prove the numbers. Then scale.' },
+        { num: '04', t: 'Optimize', d: 'AI gets smarter the longer it runs. We tune, monitor, and expand continuously.' },
+      ],
+      foot: 'No long contracts. No ripping out what works. Just measurable wins, fast.',
+    },
+    industries: {
+      restaurants: {
+        eyebrow: 'Industry 01 · Restaurants',
+        title: 'Smarter dining operations.\nSeamless guest experiences.',
+        context: 'USD 3.54B foodservice market in 2025, projected to reach USD 5.28B by 2030 at 8.3% CAGR. 3,400+ outlets, 1.04M+ delivery-app users. Delivery growing fastest at ~12% CAGR. 95% of food imported \u2014 margin pressure is the #1 conversation in every operator\u2019s office.',
+        problems: [
+          { html: '<b>No-shows cost 5\u201320% of revenue.</b> Average no-show rate sits at 15\u201320%.' },
+          { html: '<b>Two-thirds of customers</b> abandon a restaurant that doesn\u2019t answer the phone.' },
+          { html: '<b>Front-of-house turnover is brutal</b>, leaving managers stuck doing admin.' },
+        ],
+        solutions: [
+          { t: 'AI Voice Reservation Agent (AR + EN)', d: 'Answers every call 24/7, books, modifies, manages waitlists. Never on break.' },
+          { t: 'Smart Confirmation & No-Show Predictor', d: 'WhatsApp confirmations + risk flags using booking history, weather, party size.' },
+          { t: 'Dynamic Waitlist Engine', d: 'When cancellations happen, the slot is offered via WhatsApp within seconds.' },
+          { t: 'Personalized Guest Marketing', d: 'AI analyzes delivery + dine-in data to send the right offer at the right time.' },
+          { t: 'Demand Forecasting Dashboard', d: 'Predict weekend covers, optimize staffing, reduce food waste.' },
+        ],
+        impact: [
+          { n: '27\u201335%', l: 'Cut in no-shows from AI reservation systems' },
+          { n: '87%', l: 'Fewer missed calls with voice AI' },
+          { n: '15\u201330%', l: 'Lost reservations recovered via auto-confirmations' },
+        ],
+      },
+      clinics: {
+        eyebrow: 'Industry 02 · Clinics (Dental & Beauty)',
+        title: 'Intelligent automation\nfor modern patient care.',
+        context: 'Kuwait healthcare market USD 6.67B (2025) \u2192 USD 12.24B by 2032 at 9.17% CAGR. USD 2,292 per-capita public spend (5x global median). 3.9M users on the new national patient system. Regulators tightening: 5 clinics closed and 23 referred to legal review in 2025.',
+        problems: [
+          { html: '<b>Patient no-shows range 7\u201333%</b>, costing significant revenue per missed slot.' },
+          { html: '<b>Front desks are overwhelmed</b> with bilingual calls, WhatsApp, walk-ins, follow-ups, insurance.' },
+          { html: '<b>~1/3 of patients abandon booking</b> because they couldn\u2019t get through.' },
+        ],
+        solutions: [
+          { t: 'AI Receptionist (Voice + Chat, AR + EN)', d: '24/7 booking across phone, WhatsApp, IG DM, web. Recognizes returning patients.' },
+          { t: 'Intelligent Recall & Follow-Up Engine', d: '6-month cleanings, post-treatment check-ins, personalized cosmetic aftercare.' },
+          { t: 'Digital Intake Forms', d: 'Mobile-friendly, smart pre-fill. Cuts front-desk admin per patient by 60\u201370%.' },
+          { t: 'Treatment Plan Communication', d: 'AI generates patient-friendly summaries with visuals after consultations.' },
+          { t: 'Review & Reputation Automation', d: 'Happy patients prompted for Google reviews; unhappy routed to the owner first.' },
+        ],
+        impact: [
+          { n: '29%', l: 'Drop in no-shows from self-scheduling alone' },
+          { n: '20%', l: 'Boost in patient throughput' },
+          { n: '15\u201325%', l: 'Lost patients recovered via AI recall' },
+        ],
+      },
+      healthcare: {
+        eyebrow: 'Industry 03 · Healthcare & Hospitals',
+        title: 'Patient-first efficiency,\nat scale.',
+        context: 'Hospital services market USD 6.4B (2024) \u2192 USD 9.1B by 2030. 2024/25 health budget USD 10B (11% of govt spend) \u2014 USD 608M for infrastructure, USD 56M for digital transformation. The new Hospital Information Exchange will digitize 28 public hospitals \u2014 the largest healthcare digitization program in Kuwait\u2019s history.',
+        problems: [
+          { html: '<b>Administrative overhead</b> consumes a significant share of total healthcare spend.' },
+          { html: '<b>Staffing pressures</b> mean clinicians spend hours on documentation instead of care.' },
+          { html: '<b>Patient navigation is broken.</b> Patients leave appointments confused \u2014 driving readmissions.' },
+          { html: '<b>Compliance and reporting</b> drain leadership time that should be on care quality.' },
+        ],
+        solutions: [
+          { t: 'Hospital-grade AI Voice Agents (AR + EN)', d: 'Scheduling, triage, refills, post-discharge follow-ups across thousands of patients.' },
+          { t: 'Automated Patient Navigation', d: 'Personalized "what\u2019s next" assistant after every appointment.' },
+          { t: 'Clinical Documentation Assistance', d: 'AI drafts notes from clinician\u2013patient conversations.' },
+          { t: 'Predictive Readmission & Risk Models', d: 'Flag high-risk patients before discharge for early intervention.' },
+          { t: 'Automated Compliance Reporting', d: 'Live data from EHR, billing, ops into board-ready dashboards.' },
+        ],
+        impact: [
+          { n: '20\u201338%', l: 'Reduction in no-shows across hospital networks' },
+          { n: '30%+', l: 'Service-level lift via AI contact centers' },
+          { n: '50\u201370%', l: 'Less physician documentation time' },
+        ],
+      },
+      manufacturing: {
+        eyebrow: 'Industry 04 · Manufacturing',
+        title: 'Smart manufacturing\nthrough AI automation.',
+        context: 'National Industrial Strategy 2035 targets value-added production and FDI. Construction & industrial pipeline USD 15.5B (2025) \u2192 USD 21.5B by 2031, anchored in 300 active projects worth USD 115B. KDIPA economic zones offer 100% foreign ownership and tax exemptions.',
+        problems: [
+          { html: '<b>Unplanned downtime is the #1 profit killer.</b> Fortune 500 manufacturers lose ~11% of revenues to outages.' },
+          { html: 'Each downtime hour now costs <b>~50% more than in 2019</b>. Auto: up to <b>$2.3M/hr</b>; semis: <b>$1M+</b>.' },
+          { html: '<b>Quality control still relies on humans</b> \u2014 error-prone, slow, inconsistent across shifts.' },
+          { html: '<b>Supply chain blind spots</b> drive over-ordering, stockouts, and production halts.' },
+        ],
+        solutions: [
+          { t: 'Predictive Maintenance Dashboard', d: 'IoT + ML flag bearing, motor, conveyor failures weeks before they happen.' },
+          { t: 'AI Vision Quality Control', d: 'Cameras inspect at line speed with up to 90% defect-detection accuracy.' },
+          { t: 'Production Scheduling Optimizer', d: 'Sequences orders to maximize throughput and minimize changeover.' },
+          { t: 'Supplier & Inventory Intelligence', d: 'Dynamic safety stock, automated reorders, supplier risk monitoring.' },
+          { t: 'Energy & OEE Dashboards', d: 'Live overall-equipment-effectiveness scoring across every line and shift.' },
+        ],
+        impact: [
+          { n: '30\u201350%', l: 'Less unplanned downtime' },
+          { n: '70%', l: 'Fewer breakdowns from predictive maintenance' },
+          { n: '10:1\u201330:1', l: 'Predictive-maintenance ROI in 12\u201318 months' },
+        ],
+      },
+      logistics: {
+        eyebrow: 'Industry 05 · Logistics & Supply Chain',
+        title: 'Intelligent logistics\noperations.',
+        context: 'Logistics & warehousing market KWD 1.3B (2023), 6.8% CAGR through 2029. Mubarak Al-Kabeer Port being built for 8M+ TEUs annually (USD 4.1B EPC). Courier market USD 210M, growing 7%. Yet 35%+ of warehousing facilities still operate below international efficiency standards.',
+        problems: [
+          { html: '<b>Empty miles and warehouse bottlenecks</b> silently eat margin.' },
+          { html: '<b>Forecast errors drive 35% excess inventory</b> \u2014 capital tied up in pallets that should be moving.' },
+          { html: '<b>Visibility is fragmented</b> across 6+ disconnected systems.' },
+          { html: '<b>Last-mile costs are exploding</b> as Kuwaiti consumers expect same/next-day delivery.' },
+        ],
+        solutions: [
+          { t: 'AI Route Optimization Engine', d: 'Recalculates routes hourly on Kuwait traffic, weather, fuel, new orders.' },
+          { t: 'Warehouse Automation Dashboard', d: 'AI-powered slotting, picking, yard scheduling adapting to live demand.' },
+          { t: 'Demand Forecasting Model', d: 'SKU-level demand 30/60/90 days out \u2014 critical for import-heavy operations.' },
+          { t: 'Real-time Shipment Visibility Hub', d: 'Every truck, container, order on one screen. Anomalies trigger alerts.' },
+          { t: 'AI Customer Comms (AR + EN)', d: 'Proactive WhatsApp delivery updates, automated dispute handling.' },
+        ],
+        impact: [
+          { n: '5\u201320%', l: 'Total logistics cost reduction (McKinsey)' },
+          { n: '35%', l: 'Inventory reduction with AI-driven supply chains' },
+          { n: '307%', l: 'Avg. ROI of AI control towers in 18 months' },
+        ],
+      },
+      realestate: {
+        eyebrow: 'Industry 06 · Real Estate',
+        title: 'AI-powered real estate\noperations.',
+        context: 'Q4 2024 sales surged ~28% QoQ to KWD 1.08B \u2014 highest in 2+ years. ~7.2% CAGR forecast 2026\u201332. ~105K housing applications pending, growing to ~197K by 2035. Three new mega-cities under construction. Anti-land-monopoly law (Mar 2026) and new mortgage law up to KWD 140K reshape the buyer financing channel.',
+        problems: [
+          { html: '<b>Speed-to-lead decides everything.</b> 5-minute responders are <b>100x</b> more likely to connect.' },
+          { html: '<b>78% of buyers go with the first agent</b> who responds. Most leads die before a conversation.' },
+          { html: '<b>Most leads need 8\u201312 follow-ups</b>; majority arrive after office hours.' },
+          { html: '<b>Property managers are buried in admin</b> instead of growing portfolios.' },
+        ],
+        solutions: [
+          { t: '24/7 AI Lead Qualifier (Voice + WA + Web)', d: 'Engages every lead in seconds in AR + EN. Books showings to the calendar.' },
+          { t: 'Predictive Lead Scoring', d: 'Ranks every lead by likelihood to convert. Hot leads jump the queue.' },
+          { t: 'Automated Multi-Touch Nurture', d: 'Long-cycle leads get personalized SMS/email/WA sequences over weeks.' },
+          { t: 'Property Management AI Hub', d: 'Automated rent collection, maintenance triage, lease renewals.' },
+          { t: 'Market Intelligence Dashboard', d: 'Live transaction volumes by governorate, comps, pricing trends.' },
+        ],
+        impact: [
+          { n: '~20%', l: 'Lead-scoring conversion lift' },
+          { n: '40%+', l: 'Lead-capture improvement vs. manual' },
+          { n: '15\u201327h', l: 'Reclaimed per agent per week' },
+        ],
+      },
+    },
+    s12: {
+      eyebrow: '05 · Why Augmentics AI',
+      title: 'We\u2019re not another SaaS vendor.\nWe\u2019re your AI engineering partner.',
+      bad: { h: 'OFF-THE-SHELF SAAS', items: ['Generic templates', 'Forces you to fit the tool', 'Black-box AI', 'Per-seat pricing forever', 'Rip-and-replace migrations', 'Setup-and-leave', 'English-only'] },
+      good: { h: 'AUGMENTICS AI', items: ['Custom-built for your operations', 'Tool fits your stack and workflow', 'Transparent, auditable models', 'Engineered ROI per workflow', 'Plugs into what you already use', 'Continuous tuning and expansion', 'Built for Arabic + English from day one'] },
+      foot: 'We embed with your team. We measure outcomes. We share the spreadsheet.',
+    },
+    s13: {
+      eyebrow: '06 · Implementation roadmap',
+      title: 'From kickoff to live ROI\nin 30\u201390 days.',
+      phases: [
+        { time: 'Week 1\u20132', t: 'Discovery', d: 'Operations audit, ROI mapping, priority workflows identified.' },
+        { time: 'Week 2\u20134', t: 'Design', d: 'Workflow architecture, integrations scoped, success metrics defined.' },
+        { time: 'Week 4\u20138', t: 'Pilot Build', d: 'First workflow built, tested, deployed in one team or location.' },
+        { time: 'Week 8\u201310', t: 'Live Pilot', d: 'Data collected, metrics measured, first ROI report delivered.' },
+        { time: 'Week 10+', t: 'Scale', d: 'Roll out to additional teams, locations, or workflows.' },
+        { time: 'Ongoing', t: 'Optimize', d: 'Continuous tuning as the AI learns from your data.' },
+      ],
+    },
+    s14: {
+      eyebrow: '07 · Expected impact range',
+      title: 'What clients typically see\nin the first 90 days.',
+      stats: [
+        { n: '20\u201340%', l: 'reduction in admin and repetitive task time' },
+        { n: '15\u201335%', l: 'reduction in no-shows / missed leads / missed calls' },
+        { n: '10\u201325%', l: 'lift in revenue per location, agent, or line' },
+        { n: '2\u20136 mo', l: 'typical payback period on engagement cost' },
+      ],
+      side: { h: '24/7 coverage. Arabic + English. No hiring.', d: 'Your AI never sleeps, never quits, never asks for a raise.' },
+      note: 'Conservative ranges based on global industry research. Actual results depend on industry, baseline, and engagement scope. We model your specific upside in the Discovery phase.',
+    },
+    s15: {
+      eyebrow: '08 · A final thought',
+      quote: 'The businesses that will dominate the next decade aren\u2019t the ones with the most people. They\u2019re the ones whose people are doing the most valuable work \u2014 because AI is doing everything else.',
+      after: 'Vision 2035 has set the direction. The window to be early is closing. Your competitors are already moving. The question isn\u2019t whether AI belongs in your operations.',
+      after2: 'It\u2019s whether you\u2019ll lead the change \u2014 or chase it.',
+    },
+    s16: {
+      eyebrow: '09 · Let\u2019s talk',
+      title: 'Ready to engineer\nyour growth?',
+      lede: 'Book your free strategy call. We\u2019ll spend 30 minutes mapping where AI can drive the biggest ROI in your business. No deck. No pressure. Just a conversation about your numbers.',
+      contacts: [
+        { type: 'email', v: 'hello@augmentics.ai' },
+        { type: 'web', v: 'augmentics.ai' },
+        { type: 'cal', v: 'Book Free Consulting' },
+      ],
+      cta: 'Book Free Strategy Call',
+      tagline: 'Engineer Your Growth. Intelligently.',
+    },
+  },
+
+  ar: {
+    dir: 'rtl',
+    common: { slide: 'شريحة', of: 'من', problem: 'المشكلة', context: 'سياق السوق الكويتيّ', build: 'ما الذي نبنيه لك', impact: 'الأثر الممكن', industry: 'القطاع', footer: 'أوجمنتكس · النسخة الكويتيّة · رؤية 2035' },
+    cover: {
+      eyebrow: 'أوجمنتكس · النسخة الكويتيّة · 2026',
+      title: 'هندسة النموّ\nبأتمتة ذكاءٍ\nاصطناعيّ ذكية',
+      sub: 'مصمَّمٌ لاقتصاد الكويت الجديد. متوافقٌ مع رؤية 2035.',
+      meta: [
+        { label: 'مُعَدّ من', value: 'أوجمنتكس' },
+        { label: 'التاريخ', value: '2026' },
+        { label: 'العميل', value: '[اسم العميل]' },
+      ],
+      tags: ['عربي + إنجليزي · مباشر', 'متوافق مع رؤية 2035', 'هندسة ذكاءٍ مخصّصة'],
+    },
+    s2: {
+      eyebrow: '01 · لحظة الكويت',
+      title: 'الكويت تعيد كتابة اقتصادها.\nهل عمليّاتك جاهزة؟',
+      lede: 'رؤية 2035 ليست شعاراً — بل برنامج بنية تحتيّة وإصلاحات بأكثر من 124 مليار دولار يُعيد تشكيل كلّ قطاع رئيس في البلد.',
+      pillars: [
+        { n: '+124 مليار $', l: 'برنامج البنية التحتيّة والإصلاح ضمن رؤية 2035' },
+        { n: '10 مليار $', l: 'ميزانية صحيّة سنويّة · 56 مليون $ للتحوّل الرقميّ' },
+        { n: '69%', l: 'النموّ المستهدَف في توظيف القطاع الخاصّ' },
+        { n: '300', l: 'مشروع كبير نشط بقيمة 115 مليار $' },
+      ],
+      bullets: [
+        'ميناء مبارك الكبير · مدينة الحرير · جنوب سعد العبدالله',
+        'قوانين استثمار أجنبيّ جديدة وإقامات حديثة 10–15 سنة',
+        'قانون مكافحة احتكار الأراضي يُعيد توجيه رأس المال نحو الإنتاج',
+      ],
+      out: 'في سوقٍ ينمو بهذه السرعة، الفائزون ليسوا الأكثر موظفين — بل من يقوم موظّفوهم بأكثر الأعمال قيمة.',
+    },
+    s3: {
+      eyebrow: '02 · فحص الواقع في 30 ثانية',
+      title: 'أعمالك تنزف أموالاً\nمن أماكن لا ترَاها.',
+      intro: 'في كلّ قطاع كويتيّ، تعود نفس القتلة الصامتين الخمسة:',
+      items: [
+        { t: 'مكالمات فائتة واستجابات بطيئة', d: 'العملاء يتركونك خلال دقائق إلى المنافس.' },
+        { t: 'أعمال إدارية متكرّرة', d: 'ساعاتٌ كان يجب أن تخدم العملاء، تذهب للجداول.' },
+        { t: 'عدم الحضور وسوء الجدولة', d: 'مقاعد ومواعيد وشاحنات وكراسي فارغة.' },
+        { t: 'بياناتٌ محبوسة في واتساب وPDF', d: 'غير مرئيّة لمن يتّخذ القرار.' },
+        { t: 'عملياتٌ ردّ فعليّة', d: 'إصلاح المشاكل بعد أن كلّفتك المال.' },
+      ],
+      kicker: 'مشكلتك ليست في الأشخاص. مشكلتك في',
+      kicker2: 'الأنظمة.',
+      out: 'في 2026، الفائزون يتركون للذكاء الاصطناعيّ إدارة الأنظمة ليتفرّغ موظّفوهم لما يجيده الإنسان.',
+    },
+    s4: {
+      eyebrow: '03 · من نحن',
+      title: 'نحن نهندس النتائج،\nلا البرمجيات.',
+      lede: 'تبني أوجمنتكس حلول ذكاء اصطناعيّ مخصّصة تبسّط العمليّات وتكشف الرؤى الخفيّة وتوسّع الكفاءة — دون إعادة بناء عملك.',
+      pillars: [
+        { t: 'مخصَّص', d: 'ليس SaaS جاهزاً. مهندَسٌ لعمليّاتك.' },
+        { t: 'متخصّصٌ بالقطاع', d: 'مبنيّ على طريقة عمل الكويت فعلاً.' },
+        { t: 'متكامل', d: 'يتّصل بالأدوات التي تستخدمها.' },
+        { t: 'قابل للقياس', d: 'كلّ سير عمل مرتبطٌ برقم على قائمة الأرباح.' },
+        { t: 'متوافقٌ مع 2035', d: 'حديث، رقميّ، جاهز للمستقبل.' },
+      ],
+      foot: 'لا نبيع برمجيات. نهندس نتائج.',
+    },
+    s5: {
+      eyebrow: '04 · كيف نعمل',
+      title: 'تعاونٌ من أربع خطوات،\nحول أرباحك.',
+      phases: [
+        { num: '01', t: 'التشخيص', d: 'نرسم خريطة عملياتك ونحدّد التسرّبات ونرتّب الإصلاحات حسب العائد.' },
+        { num: '02', t: 'التصميم', d: 'نبني سير عمل ذكيّاً مخصّصاً لمنظومتك \u2014 CRM وأدواتك وبياناتك.' },
+        { num: '03', t: 'التشغيل', d: 'تجربة في فريق أو فرع. نُثبت الأرقام. ثم نوسّع.' },
+        { num: '04', t: 'التحسين', d: 'الذكاء الاصطناعيّ يصبح أذكى مع الوقت. نضبط ونوسّع باستمرار.' },
+      ],
+      foot: 'لا عقود طويلة. لا اقتلاع لما يعمل. مكاسب قابلة للقياس وبسرعة.',
+    },
+    industries: {
+      restaurants: {
+        eyebrow: 'القطاع 01 · المطاعم',
+        title: 'تشغيلٌ أذكى للمطعم.\nتجربةُ ضيوفٍ سلسة.',
+        context: 'سوق المطاعم الكويتيّ 3.54 مليار $ في 2025، ويتوقّع وصوله إلى 5.28 مليار $ عام 2030 بنموّ 8.3%. أكثر من 3,400 منفذ و1.04 مليون مستخدم تطبيقات توصيل. التوصيل ينمو الأسرع 12%. الكويت تستورد 95% من غذائها — ضغط الهامش هو الحديث الأوّل لكلّ مشغّل.',
+        problems: [
+          { html: '<b>عدم الحضور يُكلّف 5–20% من الإيرادات.</b> المتوسّط 15–20%.' },
+          { html: '<b>ثُلثا العملاء</b> يتركون مطعماً لا يردّ على الهاتف.' },
+          { html: '<b>دوران الموظفين عالٍ</b> ويعلق المدراء في الإدارة بدل قيادة الخدمة.' },
+        ],
+        solutions: [
+          { t: 'وكيل صوتيّ ذكيّ (عربي + إنجليزي)', d: 'يردّ على كلّ مكالمة 24/7، يحجز ويعدّل ويدير الانتظار. لا يأخذ استراحة.' },
+          { t: 'مؤكّد ومتنبّئ بعدم الحضور', d: 'تأكيدات واتساب + إشارات مخاطر بناءً على التاريخ والطقس.' },
+          { t: 'محرّك قائمة انتظار ديناميكيّ', d: 'عند الإلغاء يُعرض المقعد عبر واتساب خلال ثوانٍ.' },
+          { t: 'تسويقٌ مخصّص', d: 'يحلّل بيانات التوصيل والداخل ليُرسل العرض المناسب.' },
+          { t: 'لوحة توقّع الطلب', d: 'توقّع غطاء العطلة، تحسين الجدولة، تقليل هدر الطعام.' },
+        ],
+        impact: [
+          { n: '27–35%', l: 'انخفاض في عدم الحضور' },
+          { n: '87%', l: 'مكالمات فائتة أقلّ' },
+          { n: '15–30%', l: 'حجوزات مستردّة عبر التأكيد الآليّ' },
+        ],
+      },
+      clinics: {
+        eyebrow: 'القطاع 02 · العيادات (أسنان وتجميل)',
+        title: 'أتمتةٌ ذكية\nلرعاية المريض الحديثة.',
+        context: 'سوق الرعاية الصحيّة 6.67 مليار $ (2025) ← 12.24 مليار $ بحلول 2032 بنموّ 9.17%. الإنفاق العامّ للفرد 2,292 $ — 5 أضعاف المتوسّط العالميّ. 3.9 مليون مستخدم على النظام الوطنيّ الجديد. الرقابة تتشدّد: إغلاق 5 عيادات وإحالة 23 للقضاء في 2025.',
+        problems: [
+          { html: '<b>غياب المرضى 7–33%</b> يُكلّف إيراداتٍ كبيرة لكلّ موعد ضائع.' },
+          { html: '<b>الاستقبال مُثقَل</b> بمكالمات بلغتين وواتساب ومتابعات وتأمين.' },
+          { html: '<b>~ ثُلث المرضى يتركون الحجز</b> لأنّهم لم يستطيعوا الوصول.' },
+        ],
+        solutions: [
+          { t: 'موظّف استقبال ذكيّ (عربي + إنجليزي)', d: 'حجوزات 24/7 عبر الهاتف وواتساب وإنستجرام والموقع.' },
+          { t: 'محرّك تذكير ومتابعة', d: 'تنظيف 6 أشهر، متابعة بعد العلاج، رعاية تجميليّة شخصيّة.' },
+          { t: 'نماذج استقبال رقميّة', d: 'مهيّأة للموبايل. تخفّض وقت الإدارة 60–70%.' },
+          { t: 'تواصل خطّة العلاج', d: 'ملخّصات بسيطة بصوريّة بعد كلّ استشارة.' },
+          { t: 'أتمتة المراجعات', d: 'الراضون لجوجل، الغاضبون للمالك أوّلاً.' },
+        ],
+        impact: [
+          { n: '29%', l: 'انخفاض في الغياب من الجدولة الذاتيّة' },
+          { n: '20%', l: 'زيادة في إنتاجيّة المرضى' },
+          { n: '15–25%', l: 'مرضى مستردّون عبر التذكير الذكيّ' },
+        ],
+      },
+      healthcare: {
+        eyebrow: 'القطاع 03 · المستشفيات والرعاية',
+        title: 'كفاءةٌ تضع المريض أوّلاً،\nعلى نطاقٍ واسع.',
+        context: 'سوق المستشفيات 6.4 مليار $ (2024) ← 9.1 مليار $ بحلول 2030. ميزانية 2024/25 الصحيّة 10 مليار $ (11% من إنفاق الحكومة) — 608 مليون $ للبنية و56 مليون $ للتحوّل الرقميّ. منصّة تبادل المعلومات الجديدة سترقمن 28 مستشفى عامّاً.',
+        problems: [
+          { html: '<b>الأعباء الإداريّة</b> تستهلك حصّةً كبيرة من الإنفاق.' },
+          { html: '<b>نقص الكوادر</b> يجعل الأطبّاء يقضون ساعات في التوثيق.' },
+          { html: '<b>تنقّل المرضى مكسور.</b> يتركون مواعيدهم محتارين.' },
+          { html: '<b>التقارير والامتثال</b> تستنزف وقت القيادة.' },
+        ],
+        solutions: [
+          { t: 'وكلاء صوتيّون بمستوى المستشفيات', d: 'جدولة، فرز، إعادة وصفات، متابعات بعد الخروج.' },
+          { t: 'تنقّل المرضى الآليّ', d: 'مساعد "ما التالي" مخصّص بعد كلّ موعد.' },
+          { t: 'مساعد التوثيق السريريّ', d: 'يكتب الملاحظات من محادثة الطبيب.' },
+          { t: 'نماذج تنبّؤ بإعادة الدخول', d: 'يُشير لمرضى عالي المخاطر قبل الخروج.' },
+          { t: 'تقارير امتثال آليّة', d: 'لوحات حيّة من EHR والفوترة.' },
+        ],
+        impact: [
+          { n: '20–38%', l: 'انخفاض في الغياب' },
+          { n: '+30%', l: 'تحسّن في مستوى الخدمة' },
+          { n: '50–70%', l: 'وقتٌ أقلّ للتوثيق' },
+        ],
+      },
+      manufacturing: {
+        eyebrow: 'القطاع 04 · التصنيع',
+        title: 'تصنيعٌ ذكيّ\nبأتمتةٍ ذكاء اصطناعيّ.',
+        context: 'الاستراتيجيّة الصناعيّة الوطنيّة 2035 تستهدف الإنتاج عالي القيمة وجذب الاستثمار. خطّ مشاريع البناء والصناعة 15.5 مليار $ (2025) ← 21.5 مليار $ بحلول 2031 ضمن 300 مشروع نشط بـ 115 مليار $. مناطق KDIPA الاقتصاديّة تتيح ملكيّة أجنبيّة 100%.',
+        problems: [
+          { html: '<b>التوقّف غير المخطّط أكبر قاتل أرباح.</b> Fortune 500 تخسر 11% من الإيرادات.' },
+          { html: 'كلفة ساعة التوقّف <b>50% أعلى من 2019</b>. السيّارات: <b>2.3 مليون $/س</b>.' },
+          { html: '<b>الجودة لا تزال يدويّة</b> — معرّضة للخطأ.' },
+          { html: '<b>عمى سلاسل الإمداد</b> يُؤدّي إلى طلب زائد ونفاد.' },
+        ],
+        solutions: [
+          { t: 'لوحة صيانة تنبّؤيّة', d: 'IoT + تعلّم آلي تكشف الأعطال قبل أسابيع.' },
+          { t: 'فحص جودة بصريّ', d: 'كاميرات بدقّة كشف عيوب 90%.' },
+          { t: 'مُحسِّن جدولة الإنتاج', d: 'يرتّب الطلبات لزيادة الإنتاجيّة.' },
+          { t: 'ذكاء الموردين والمخزون', d: 'مخزون أمان ديناميكيّ، طلبات شراء آليّة.' },
+          { t: 'لوحات الطاقة وOEE', d: 'تقييم حيّ في كلّ خطّ ووردية.' },
+        ],
+        impact: [
+          { n: '30–50%', l: 'انخفاض في التوقّف غير المخطّط' },
+          { n: '70%', l: 'أعطال أقلّ' },
+          { n: '10:1–30:1', l: 'عائد الصيانة التنبّؤيّة في 12–18 شهراً' },
+        ],
+      },
+      logistics: {
+        eyebrow: 'القطاع 05 · اللوجستيّات',
+        title: 'عمليّاتٌ لوجستيّة\nذكيّة.',
+        context: 'سوق اللوجستيّات 1.3 مليار د.ك (2023) بنموّ 6.8% حتى 2029. ميناء مبارك الكبير لـ 8+ ملايين TEU سنويّاً (4.1 مليار $ EPC). سوق التوصيل 210 مليون $ بنموّ 7%. أكثر من 35% من المستودعات تعمل دون المعايير الدوليّة.',
+        problems: [
+          { html: '<b>الأميال الفارغة وعنق المستودع</b> تأكل الهامش.' },
+          { html: '<b>أخطاء التنبّؤ تسبّب 35% فائض مخزون.</b>' },
+          { html: '<b>الرؤية مفتّتة</b> عبر 6+ أنظمة.' },
+          { html: '<b>كلفة الميل الأخير ترتفع</b> مع طلب التوصيل في اليوم نفسه.' },
+        ],
+        solutions: [
+          { t: 'محرّك تحسين المسارات', d: 'يُعيد الحساب كلّ ساعة بناءً على المرور والطقس.' },
+          { t: 'لوحة أتمتة المستودعات', d: 'تخصيص والتقاط ذكيّ.' },
+          { t: 'نموذج توقّع الطلب', d: 'مستوى SKU بمدى 30/60/90 يوماً.' },
+          { t: 'مركز رؤية شحنات حيّ', d: 'كلّ شاحنة وحاوية على شاشة واحدة.' },
+          { t: 'تواصل العملاء (عربي + إنجليزي)', d: 'تحديثات واتساب استباقيّة.' },
+        ],
+        impact: [
+          { n: '5–20%', l: 'خفض كلفة اللوجستيّات (ماكنزي)' },
+          { n: '35%', l: 'انخفاض في المخزون' },
+          { n: '307%', l: 'متوسّط ROI لأبراج التحكّم في 18 شهراً' },
+        ],
+      },
+      realestate: {
+        eyebrow: 'القطاع 06 · العقارات',
+        title: 'عمليّاتٌ عقاريّة\nمدعومةٌ بالذكاء.',
+        context: 'مبيعات الربع الرابع 2024 قفزت 28% إلى 1.08 مليار د.ك — الأعلى منذ سنتين. نموّ متوقّع 7.2% للفترة 2026–32. ~105 ألف طلب إسكاني معلَّق، يصل إلى ~197 ألفاً بحلول 2035. ثلاث مدن جديدة قيد البناء. قانون احتكار الأراضي (مارس 2026) وقانون الرهن الجديد بـ 140 ألف د.ك يُعيدان رسم تمويل المشتري.',
+        problems: [
+          { html: '<b>سرعة الردّ تحسم كلّ شيء.</b> الردّ خلال 5 دقائق أكثر تواصلاً <b>بـ 100 ضعف</b>.' },
+          { html: '<b>78% من المشترين يختارون أوّل وكيلٍ يردّ.</b>' },
+          { html: '<b>أغلب العملاء يحتاجون 8–12 لمسة</b>؛ معظمها خارج الدوام.' },
+          { html: '<b>مدراء العقارات مدفونون في الإدارة.</b>' },
+        ],
+        solutions: [
+          { t: 'مؤهِّل عملاء 24/7 (صوت + واتساب + ويب)', d: 'يتفاعل بالعربي والإنجليزي ويحجز المعاينات.' },
+          { t: 'تقييم تنبّؤيّ للعملاء', d: 'الساخنون يقفزون إلى المقدّمة.' },
+          { t: 'متابعةٌ متعدّدة اللمسات', d: 'سلاسل عبر الأسابيع للعملاء طويلي الدورة.' },
+          { t: 'مركز إدارة العقارات', d: 'تحصيل إيجار، فرز صيانة، تجديد عقود.' },
+          { t: 'لوحة ذكاء السوق', d: 'بيانات حيّة بالمنطقة والمقارنات.' },
+        ],
+        impact: [
+          { n: '~20%', l: 'زيادة تحويل من تقييم العملاء' },
+          { n: '+40%', l: 'تحسّن في التقاط العملاء' },
+          { n: '15–27 س', l: 'مُسترَدّة لكلّ وكيل أسبوعيّاً' },
+        ],
+      },
+    },
+    s12: {
+      eyebrow: '05 · لماذا أوجمنتكس',
+      title: 'لسنا بائع SaaS آخر.\nنحن شريكك الهندسيّ.',
+      bad: { h: 'برمجيّات جاهزة', items: ['قوالب عامّة', 'تجبرك على التكيّف مع الأداة', 'ذكاءٌ غامض', 'تسعير دائم لكلّ مقعد', 'هجراتٌ من الصفر', 'إعدادٌ ثم انسحاب', 'إنجليزي فقط'] },
+      good: { h: 'أوجمنتكس', items: ['مبنيّ خصّيصاً لعمليّاتك', 'الأداة تتكيّف مع منظومتك', 'نماذج شفّافة', 'عائد مهندَس لكلّ سير عمل', 'تتكامل مع ما لديك', 'ضبطٌ مستمرّ', 'عربي وإنجليزي من اليوم الأوّل'] },
+      foot: 'نندمج مع فريقك. نقيس النتائج. نشاركك الجدول.',
+    },
+    s13: {
+      eyebrow: '06 · خارطة طريق التنفيذ',
+      title: 'من الانطلاق إلى عائدٍ حيّ\nخلال 30–90 يوماً.',
+      phases: [
+        { time: 'الأسبوع 1–2', t: 'الاكتشاف', d: 'تدقيق العمليّات، رسم العائد، أولويّات سير العمل.' },
+        { time: 'الأسبوع 2–4', t: 'التصميم', d: 'بنية سير العمل، نطاق التكاملات، مقاييس النجاح.' },
+        { time: 'الأسبوع 4–8', t: 'بناء التجربة', d: 'بناء واختبار ونشر أوّل سير عمل.' },
+        { time: 'الأسبوع 8–10', t: 'التجربة الحيّة', d: 'جمع البيانات، قياس المؤشّرات، أوّل تقرير.' },
+        { time: 'الأسبوع +10', t: 'التوسّع', d: 'الانتشار إلى فرق وفروع إضافيّة.' },
+        { time: 'مستمرّ', t: 'التحسين', d: 'ضبطٌ مستمرّ كلّما تعلّم الذكاء.' },
+      ],
+    },
+    s14: {
+      eyebrow: '07 · نطاقات الأثر المتوقّع',
+      title: 'ما يراه العملاء عادةً\nفي الـ 90 يوماً الأولى.',
+      stats: [
+        { n: '20–40%', l: 'انخفاض في زمن المهام الإداريّة' },
+        { n: '15–35%', l: 'انخفاض في الغياب والمكالمات الفائتة' },
+        { n: '10–25%', l: 'زيادة في الإيراد لكلّ فرع أو وكيل' },
+        { n: '2–6 أشهر', l: 'فترة استرداد نموذجيّة' },
+      ],
+      side: { h: 'تغطية 24/7. عربي وإنجليزي. بلا توظيف.', d: 'ذكاؤك الاصطناعيّ لا ينام، ولا يستقيل، ولا يطلب علاوة.' },
+      note: 'نطاقاتٌ متحفّظة. النتائج تعتمد على القطاع والقاعدة. نُنمذج نموّك في مرحلة الاكتشاف.',
+    },
+    s15: {
+      eyebrow: '08 · فكرةٌ ختاميّة',
+      quote: 'الشركات التي ستهيمن على العقد القادم ليست تلك التي تملك أكبر عدد من الموظفين. بل التي يقوم موظّفوها بأكثر الأعمال قيمة — لأنّ الذكاء الاصطناعيّ يفعل الباقي.',
+      after: 'رؤية 2035 رسمت الاتجاه. نافذة التقدّم تُغلَق. منافسوك يتحرّكون فعلاً. السؤال ليس ما إذا كان الذكاء الاصطناعيّ ينتمي إلى عمليّاتك.',
+      after2: 'السؤال: هل ستقود التغيير أم تطارده؟',
+    },
+    s16: {
+      eyebrow: '09 · لنتحدّث',
+      title: 'مستعدّ لهندسة\nنموّك؟',
+      lede: 'احجز مكالمتك الاستراتيجيّة المجّانيّة. 30 دقيقة لرسم خريطة المواضع التي يحقّق فيها الذكاء الاصطناعيّ أكبر عائد. لا عرضًا. لا ضغطاً.',
+      contacts: [
+        { type: 'email', v: 'hello@augmentics.ai' },
+        { type: 'web', v: 'augmentics.ai' },
+        { type: 'cal', v: 'احجز استشارتك المجّانيّة' },
+      ],
+      cta: 'احجز مكالمتك الآن',
+      tagline: 'هندسة النموّ. بذكاء.',
+    },
+  },
+};
+
+window.CONTENT = CONTENT;
+
+  </script>
+  <script type="text/babel">
+// Slide components for Augmentics AI Kuwait Edition deck
+const { useState, useEffect, useRef } = React;
+
+// ---------- Logo ----------
+function LogoMark({ size = 76, withWordmark = false, className = '' }) {
+  // use real logo png that adapts to theme via CSS filter on .mark-img
+  return (
+    <div className={"cover-logo " + className}>
+      <div className="mark" style={{ width: size, height: size }}>
+        <img src="data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjAwIDI0MCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KICA8IS0tIE91dGVyIHRoaWNrIEEgZnJhbWUgLSBsZWZ0IGxlZyAtLT4KICA8cG9seWdvbiBwb2ludHM9IjEwMCwxMCA4MiwxMCAxMCwxNjAgMzIsMTYwIiBmaWxsPSIjMEIyNTQ1Ii8+CiAgPCEtLSBPdXRlciB0aGljayBBIGZyYW1lIC0gcmlnaHQgbGVnIC0tPgogIDxwb2x5Z29uIHBvaW50cz0iMTAwLDEwIDExOCwxMCAxOTAsMTYwIDE2OCwxNjAiIGZpbGw9IiMwQjI1NDUiLz4KICA8IS0tIEJvdHRvbSBob3Jpem9udGFsIGNyb3NzYmFyIC0tPgogIDxyZWN0IHg9IjEwIiB5PSIxNTAiIHdpZHRoPSIxODAiIGhlaWdodD0iMTQiIGZpbGw9IiMwQjI1NDUiLz4KICA8IS0tIEJsdWUgaW5uZXIgdHJpYW5nbGUgLS0+CiAgPHBvbHlnb24gcG9pbnRzPSIxMDAsNTIgMTU4LDE0OCA0MiwxNDgiIGZpbGw9IiMyNTYzRUIiLz4KICA8IS0tIFdoaXRlIHVwd2FyZCBjaGV2cm9uIGluc2lkZSBibHVlIC0tPgogIDxwb2x5Z29uIHBvaW50cz0iMTAwLDcwIDE0MCwxMzAgMTI2LDEzMCAxMDAsOTggNzQsMTMwIDYwLDEzMCIgZmlsbD0id2hpdGUiLz4KICA8IS0tIFdoaXRlIGdhcCBiZXR3ZWVuIGNyb3NzYmFyIGFuZCBibHVlICh0aGUgY3Jvc3NiYXIgb2YgdGhlIEEpIC0tPgogIDxyZWN0IHg9IjMyIiB5PSIxNDAiIHdpZHRoPSIxMzYiIGhlaWdodD0iMTAiIGZpbGw9IndoaXRlIi8+CiAgPCEtLSBBVUdNRU5USUNTIHRleHQgLS0+CiAgPHRleHQgeD0iMjIiIHk9IjE5NiIgZm9udC1mYW1pbHk9IkFyaWFsLEhlbHZldGljYSxzYW5zLXNlcmlmIiBmb250LXNpemU9IjE1LjUiIGxldHRlci1zcGFjaW5nPSIyLjUiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwQjI1NDUiPkFVR01FTlRJQ1M8L3RleHQ+CiAgPCEtLSBBSSB0ZXh0IC0tPgogIDx0ZXh0IHg9IjE2MyIgeT0iMTk2IiBmb250LWZhbWlseT0iQXJpYWwsSGVsdmV0aWNhLHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTUuNSIgbGV0dGVyLXNwYWNpbmc9IjIiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMyNTYzRUIiPkFJPC90ZXh0Pgo8L3N2Zz4=" alt="" className="mark-img light" />
+        <img src="data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjAwIDI0MCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KICA8IS0tIE91dGVyIHRoaWNrIEEgZnJhbWUgLSBsZWZ0IGxlZyAod2hpdGUgc3Ryb2tlcykgLS0+CiAgPHBvbHlnb24gcG9pbnRzPSIxMDAsMTAgODIsMTAgMTAsMTYwIDMyLDE2MCIgZmlsbD0icmdiYSgyNTUsMjU1LDI1NSwwLjg1KSIvPgogIDwhLS0gT3V0ZXIgdGhpY2sgQSBmcmFtZSAtIHJpZ2h0IGxlZyAtLT4KICA8cG9seWdvbiBwb2ludHM9IjEwMCwxMCAxMTgsMTAgMTkwLDE2MCAxNjgsMTYwIiBmaWxsPSJyZ2JhKDI1NSwyNTUsMjU1LDAuODUpIi8+CiAgPCEtLSBCb3R0b20gaG9yaXpvbnRhbCBjcm9zc2JhciAtLT4KICA8cmVjdCB4PSIxMCIgeT0iMTUwIiB3aWR0aD0iMTgwIiBoZWlnaHQ9IjE0IiBmaWxsPSJyZ2JhKDI1NSwyNTUsMjU1LDAuODUpIi8+CiAgPCEtLSBCbHVlIGlubmVyIHRyaWFuZ2xlIC0tPgogIDxwb2x5Z29uIHBvaW50cz0iMTAwLDUyIDE1OCwxNDggNDIsMTQ4IiBmaWxsPSIjMjU2M0VCIi8+CiAgPCEtLSBXaGl0ZSB1cHdhcmQgY2hldnJvbiBpbnNpZGUgYmx1ZSAtLT4KICA8cG9seWdvbiBwb2ludHM9IjEwMCw3MCAxNDAsMTMwIDEyNiwxMzAgMTAwLDk4IDc0LDEzMCA2MCwxMzAiIGZpbGw9IndoaXRlIi8+CiAgPCEtLSBEYXJrIGdhcCBiZXR3ZWVuIGNyb3NzYmFyIGFuZCBibHVlIC0tPgogIDxyZWN0IHg9IjMyIiB5PSIxNDAiIHdpZHRoPSIxMzYiIGhlaWdodD0iMTAiIGZpbGw9IiMwNjBCMUEiLz4KICA8IS0tIEFVR01FTlRJQ1MgdGV4dCAtLT4KICA8dGV4dCB4PSIyMiIgeT0iMTk2IiBmb250LWZhbWlseT0iQXJpYWwsSGVsdmV0aWNhLHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTUuNSIgbGV0dGVyLXNwYWNpbmc9IjIuNSIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0icmdiYSgyNTUsMjU1LDI1NSwwLjg1KSI+QVVHTUVOVElDUzwvdGV4dD4KICA8IS0tIEFJIHRleHQgLS0+CiAgPHRleHQgeD0iMTYzIiB5PSIxOTYiIGZvbnQtZmFtaWx5PSJBcmlhbCxIZWx2ZXRpY2Esc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNS41IiBsZXR0ZXItc3BhY2luZz0iMiIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzI1NjNFQiI+QUk8L3RleHQ+Cjwvc3ZnPg==" alt="" className="mark-img dark" />
+      </div>
+      {withWordmark && (
+        <div className="wordmark">
+          AUGMENTICS<span className="ai">AI</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TriangleBg({ size = 600, top, left, right, bottom, opacity = 0.05, rotate = 0 }) {
+  const style = { width: size, height: size, top, left, right, bottom, opacity, transform: `rotate(${rotate}deg)` };
+  return (
+    <svg className="triangle-motif" viewBox="0 0 100 100" style={style} aria-hidden="true">
+      <polygon points="50,5 95,90 5,90" fill="none" stroke="currentColor" strokeWidth="0.5"/>
+      <polygon points="50,30 78,90 22,90" fill="none" stroke="currentColor" strokeWidth="0.5"/>
+      <polygon points="50,55 65,90 35,90" fill="none" stroke="currentColor" strokeWidth="0.5"/>
+    </svg>
+  );
+}
+
+function SlideChrome({ num, total, label }) {
+  const t = window.CONTENT[window.__lang || 'en'].common;
+  return (
+    <React.Fragment>
+      <div className="slide-chrome">
+        <div>
+          <span className="slide-num">{String(num).padStart(2, '0')}</span>
+          <span className="dot"></span>
+          <span>{label}</span>
+        </div>
+        <div>{t.footer}</div>
+      </div>
+      <div className="slide-foot">
+        <div>{t.slide} {String(num).padStart(2, '0')} / {String(total).padStart(2, '0')}</div>
+        <div>AUGMENTICS.AI</div>
+      </div>
+    </React.Fragment>
+  );
+}
+
+// helper that splits a multi-line title and accents the LAST line
+function MultiTitle({ text, accentLast = true, className = "h-1" }) {
+  const lines = text.split('\n');
+  return (
+    <h2 className={className}>
+      {lines.map((line, i) => (
+        <React.Fragment key={i}>
+          {accentLast && i === lines.length - 1 ? <span className="accent">{line}</span> : line}
+          {i < lines.length - 1 && <br />}
+        </React.Fragment>
+      ))}
+    </h2>
+  );
+}
+
+const ICONS = {
+  restaurants: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3v8a3 3 0 0 0 3 3h0v8M9 3v8M6 3v8M15 3c-1.5 2-2 4-2 6s.5 4 2 5v7"/></svg>,
+  clinics: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v18M3 12h18"/><circle cx="12" cy="12" r="9"/></svg>,
+  healthcare: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12h4l2-7 4 14 2-7h6"/></svg>,
+  manufacturing: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 21V11l5 3V11l5 3V11l5 3v7H3z"/><path d="M5 7l1-3h12l1 3"/></svg>,
+  logistics: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="1" y="6" width="14" height="11" rx="1"/><path d="M15 9h4l3 3v5h-7"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/></svg>,
+  realestate: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 11l9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1V11z"/></svg>,
+};
+
+// ---------- 01 COVER ----------
+function CoverSlide({ c, num, total }) {
+  const t = c.cover;
+  return (
+    <section data-screen-label="01 Cover" className="slide cover">
+      <SlideChrome num={num} total={total} label="COVER · KUWAIT EDITION" />
+      <div className="cover-left">
+        <LogoMark size={68} withWordmark={true} />
+        <div className="eyebrow" style={{marginTop: 8}}>{t.eyebrow}</div>
+        <MultiTitle text={t.title} className="h-display" />
+        <p className="body-lg" style={{maxWidth: 720}}>{t.sub}</p>
+        <div className="cover-meta">
+          {t.meta.map((m, i) => (
+            <div key={i} className="cover-meta-item">
+              <div className="label">{m.label}</div>
+              <div className="value">{m.value}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="cover-visual">
+        <div className="ring r3"></div>
+        <div className="ring r2"></div>
+        <div className="ring r1"></div>
+        <img src="data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjAwIDI0MCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KICA8IS0tIE91dGVyIHRoaWNrIEEgZnJhbWUgLSBsZWZ0IGxlZyAod2hpdGUgc3Ryb2tlcykgLS0+CiAgPHBvbHlnb24gcG9pbnRzPSIxMDAsMTAgODIsMTAgMTAsMTYwIDMyLDE2MCIgZmlsbD0icmdiYSgyNTUsMjU1LDI1NSwwLjg1KSIvPgogIDwhLS0gT3V0ZXIgdGhpY2sgQSBmcmFtZSAtIHJpZ2h0IGxlZyAtLT4KICA8cG9seWdvbiBwb2ludHM9IjEwMCwxMCAxMTgsMTAgMTkwLDE2MCAxNjgsMTYwIiBmaWxsPSJyZ2JhKDI1NSwyNTUsMjU1LDAuODUpIi8+CiAgPCEtLSBCb3R0b20gaG9yaXpvbnRhbCBjcm9zc2JhciAtLT4KICA8cmVjdCB4PSIxMCIgeT0iMTUwIiB3aWR0aD0iMTgwIiBoZWlnaHQ9IjE0IiBmaWxsPSJyZ2JhKDI1NSwyNTUsMjU1LDAuODUpIi8+CiAgPCEtLSBCbHVlIGlubmVyIHRyaWFuZ2xlIC0tPgogIDxwb2x5Z29uIHBvaW50cz0iMTAwLDUyIDE1OCwxNDggNDIsMTQ4IiBmaWxsPSIjMjU2M0VCIi8+CiAgPCEtLSBXaGl0ZSB1cHdhcmQgY2hldnJvbiBpbnNpZGUgYmx1ZSAtLT4KICA8cG9seWdvbiBwb2ludHM9IjEwMCw3MCAxNDAsMTMwIDEyNiwxMzAgMTAwLDk4IDc0LDEzMCA2MCwxMzAiIGZpbGw9IndoaXRlIi8+CiAgPCEtLSBEYXJrIGdhcCBiZXR3ZWVuIGNyb3NzYmFyIGFuZCBibHVlIC0tPgogIDxyZWN0IHg9IjMyIiB5PSIxNDAiIHdpZHRoPSIxMzYiIGhlaWdodD0iMTAiIGZpbGw9IiMwNjBCMUEiLz4KICA8IS0tIEFVR01FTlRJQ1MgdGV4dCAtLT4KICA8dGV4dCB4PSIyMiIgeT0iMTk2IiBmb250LWZhbWlseT0iQXJpYWwsSGVsdmV0aWNhLHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTUuNSIgbGV0dGVyLXNwYWNpbmc9IjIuNSIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0icmdiYSgyNTUsMjU1LDI1NSwwLjg1KSI+QVVHTUVOVElDUzwvdGV4dD4KICA8IS0tIEFJIHRleHQgLS0+CiAgPHRleHQgeD0iMTYzIiB5PSIxOTYiIGZvbnQtZmFtaWx5PSJBcmlhbCxIZWx2ZXRpY2Esc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNS41IiBsZXR0ZXItc3BhY2luZz0iMiIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzI1NjNFQiI+QUk8L3RleHQ+Cjwvc3ZnPg==" alt="" className="cover-logo-hero" />
+        {t.tags.map((tag, i) => (
+          <div key={i} className={`floating-tag ftag-${i+1}`}>
+            <span className="dot"></span>{tag}
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+// ---------- 02 KUWAIT MOMENT ----------
+function KuwaitMomentSlide({ c, num, total }) {
+  const t = c.s2;
+  return (
+    <section data-screen-label="02 Kuwait Moment" className="slide kuwait-slide" style={{justifyContent: 'center'}}>
+      <SlideChrome num={num} total={total} label="MARKET CONTEXT" />
+      <TriangleBg size={620} top="-100" right="-160" opacity={0.04} />
+      <div className="slide-head">
+        <div className="eyebrow">{t.eyebrow}</div>
+        <MultiTitle text={t.title} className="h-1" />
+        <p className="body-lg" style={{maxWidth: 1100, marginTop: 6}}>{t.lede}</p>
+      </div>
+      <div className="kuwait-grid">
+        <div className="stats-grid kuwait-pillars">
+          {t.pillars.map((p, i) => (
+            <div key={i} className="stat-cell">
+              <div className="stat-num">{p.n}</div>
+              <div className="stat-label">{p.l}</div>
+            </div>
+          ))}
+        </div>
+        <div className="kuwait-bullets">
+          {t.bullets.map((b, i) => (
+            <div key={i} className="kb-row">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="20 6 9 17 4 12"/></svg>
+              <div>{b}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="quote-out">{t.out}</div>
+    </section>
+  );
+}
+
+// ---------- 03 REALITY ----------
+function RealitySlide({ c, num, total }) {
+  const t = c.s3;
+  return (
+    <section data-screen-label="03 Reality Check" className="slide reality">
+      <SlideChrome num={num} total={total} label="REALITY CHECK" />
+      <TriangleBg size={500} top="-60" right="-80" opacity={0.04} />
+      <div>
+        <div className="eyebrow">{t.eyebrow}</div>
+        <h2 className="h-1" style={{marginTop: 20}}>
+          {t.title.split('\n').map((line, i, arr) => (
+            <React.Fragment key={i}>
+              {i === arr.length - 1 ? <span className="accent">{line}</span> : line}
+              {i < arr.length - 1 && <br />}
+            </React.Fragment>
+          ))}
+        </h2>
+        <p className="body" style={{marginTop: 32, maxWidth: 580}}>{t.intro}</p>
+        <div style={{marginTop: 36, padding: '22px 26px', background: 'var(--surface)', borderRadius: 16, border: '1px solid var(--line)', maxWidth: 620}}>
+          <div className="body-lg" style={{color: 'var(--ink)'}}>
+            {t.kicker} <strong className="accent">{t.kicker2}</strong>
+          </div>
+          <div className="body-sm" style={{marginTop: 12, color: 'var(--muted)'}}>{t.out}</div>
+        </div>
+      </div>
+      <div className="reality-list">
+        {t.items.map((it, i) => (
+          <div key={i} className="item">
+            <div className="num">0{i+1}</div>
+            <div>
+              <div className="label">{it.t}</div>
+              <div className="desc">{it.d}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+// ---------- 04 WHO ----------
+function WhoSlide({ c, num, total }) {
+  const t = c.s4;
+  return (
+    <section data-screen-label="04 Who We Are" className="slide" style={{justifyContent: 'center'}}>
+      <SlideChrome num={num} total={total} label="ABOUT" />
+      <TriangleBg size={700} bottom="-180" left="-180" opacity={0.04} />
+      <div className="slide-head">
+        <div className="eyebrow">{t.eyebrow}</div>
+        <MultiTitle text={t.title} className="h-1" />
+        <p className="body-lg" style={{maxWidth: 980, marginTop: 12}}>{t.lede}</p>
+      </div>
+      <div className="who-pillars">
+        {t.pillars.map((p, i) => (
+          <div key={i} className="who-pillar">
+            <div className="who-num">{String(i+1).padStart(2,'0')}</div>
+            <div className="who-title">{p.t}</div>
+            <div className="who-desc">{p.d}</div>
+          </div>
+        ))}
+      </div>
+      <div className="h-2" style={{color: 'var(--ink)', marginTop: 28, textAlign: 'center'}}>
+        <span className="accent">"</span>{t.foot}<span className="accent">"</span>
+      </div>
+    </section>
+  );
+}
+
+// ---------- 05 HOW ----------
+function HowSlide({ c, num, total }) {
+  const t = c.s5;
+  return (
+    <section data-screen-label="05 How We Work" className="slide" style={{justifyContent: 'center'}}>
+      <SlideChrome num={num} total={total} label="METHODOLOGY" />
+      <TriangleBg size={600} top="-80" right="-120" opacity={0.04} rotate={20}/>
+      <div className="slide-head">
+        <div className="eyebrow">{t.eyebrow}</div>
+        <MultiTitle text={t.title} className="h-1" accentLast={false} />
+      </div>
+      <div className="phases">
+        {t.phases.map((p, i) => (
+          <div key={i} className={"phase" + (i === 1 ? ' featured' : '')}>
+            <svg className="triangle-mark" viewBox="0 0 100 100" aria-hidden="true">
+              <polygon points="50,12 92,86 8,86" fill="currentColor"/>
+            </svg>
+            <div className="step-num">PHASE {p.num}</div>
+            <div className="step-title">{p.t}</div>
+            <div className="step-desc">{p.d}</div>
+          </div>
+        ))}
+      </div>
+      <div className="h-3" style={{color: 'var(--ink)', marginTop: 36, textAlign: 'center'}}>{t.foot}</div>
+    </section>
+  );
+}
+
+// ---------- INDUSTRY (06–11) ----------
+function IndustrySlide({ c, num, total, key_, label }) {
+  const t = c.industries[key_];
+  return (
+    <section data-screen-label={`${String(num).padStart(2,'0')} ${label}`} className="slide industry">
+      <SlideChrome num={num} total={total} label={`INDUSTRY · ${label.toUpperCase()}`} />
+      <TriangleBg size={500} bottom="-100" right="-100" opacity={0.04} />
+      <div className="industry-left">
+        <div className="industry-hero">
+          <div className="icon-box">{ICONS[key_]}</div>
+          <div className="industry-name">{t.eyebrow}</div>
+        </div>
+        <h2 className="h-2">
+          {t.title.split('\n').map((line, i, arr) => (
+            <React.Fragment key={i}>
+              {line}{i < arr.length - 1 && <br />}
+            </React.Fragment>
+          ))}
+        </h2>
+        <div className="context-block">
+          <div className="ctx-tag">{c.common.context}</div>
+          <div className="ctx-body">{t.context}</div>
+        </div>
+        <div className="problem-block">
+          <h4>{c.common.problem}</h4>
+          <ul>
+            {t.problems.map((p, i) => (
+              <li key={i} dangerouslySetInnerHTML={{__html: p.html}} />
+            ))}
+          </ul>
+        </div>
+      </div>
+      <div style={{display: 'flex', flexDirection: 'column', gap: 24, minHeight: 0}}>
+        <div className="solutions">
+          <h4>{c.common.build}</h4>
+          {t.solutions.map((s, i) => (
+            <div key={i} className="sol">
+              <div className="num">{String(i+1).padStart(2,'0')}</div>
+              <div>
+                <div className="sol-title">{s.t}</div>
+                <div className="sol-desc">{s.d}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div>
+          <h4 className="impact-h">
+            {c.common.impact}
+          </h4>
+          <div className="impact">
+            {t.impact.map((im, i) => (
+              <div key={i} className="impact-card">
+                <div className="impact-num">{im.n}</div>
+                <div className="impact-label">{im.l}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// ---------- 12 WHY US ----------
+function WhySlide({ c, num, total }) {
+  const t = c.s12;
+  const Check = () => <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#2D7FF9" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>;
+  const X = () => <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>;
+  return (
+    <section data-screen-label="12 Why Augmentics" className="slide" style={{justifyContent: 'center'}}>
+      <SlideChrome num={num} total={total} label="DIFFERENTIATION" />
+      <div className="slide-head">
+        <div className="eyebrow">{t.eyebrow}</div>
+        <MultiTitle text={t.title} className="h-1" />
+      </div>
+      <div className="compare">
+        <div className="compare-col bad">
+          <h4>{t.bad.h}</h4>
+          <ul>
+            {t.bad.items.map((it, i) => (
+              <li key={i}><X/>{it}</li>
+            ))}
+          </ul>
+        </div>
+        <div className="compare-col good">
+          <h4>{t.good.h}</h4>
+          <ul>
+            {t.good.items.map((it, i) => (
+              <li key={i}><Check/>{it}</li>
+            ))}
+          </ul>
+        </div>
+      </div>
+      <div className="h-3" style={{color: 'var(--ink)', marginTop: 28, textAlign: 'center', maxWidth: 1200, marginLeft: 'auto', marginRight: 'auto'}}>{t.foot}</div>
+    </section>
+  );
+}
+
+// ---------- 13 ROADMAP ----------
+function RoadmapSlide({ c, num, total }) {
+  const t = c.s13;
+  return (
+    <section data-screen-label="13 Roadmap" className="slide" style={{justifyContent: 'center'}}>
+      <SlideChrome num={num} total={total} label="IMPLEMENTATION" />
+      <TriangleBg size={600} bottom="-180" right="-200" opacity={0.04} />
+      <div className="slide-head">
+        <div className="eyebrow">{t.eyebrow}</div>
+        <MultiTitle text={t.title} className="h-1" />
+      </div>
+      <div className="roadmap">
+        <div className="roadmap-track">
+          {t.phases.map((p, i) => (
+            <div key={i} className={"phase-pill" + (i === t.phases.length - 1 ? ' last' : '')}>
+              <div className="pp-time">{p.time}</div>
+              <div className="pp-title">{p.t}</div>
+              <div className="pp-desc">{p.d}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// ---------- 14 IMPACT RANGE ----------
+function ImpactSlide({ c, num, total }) {
+  const t = c.s14;
+  return (
+    <section data-screen-label="14 Impact Range" className="slide" style={{justifyContent: 'center'}}>
+      <SlideChrome num={num} total={total} label="EXPECTED IMPACT" />
+      <TriangleBg size={700} top="-100" left="-200" opacity={0.04} />
+      <div className="slide-head">
+        <div className="eyebrow">{t.eyebrow}</div>
+        <MultiTitle text={t.title} className="h-1" />
+      </div>
+      <div className="roi-grid">
+        <div className="roi-stats">
+          {t.stats.map((s, i) => (
+            <div key={i} className="roi-row">
+              <div className="num">{s.n}</div>
+              <div className="lbl">{s.l}</div>
+            </div>
+          ))}
+        </div>
+        <div className="impact-side">
+          <svg width="60" height="60" viewBox="0 0 100 100" style={{color: '#2D7FF9', position: 'relative', zIndex: 1}}>
+            <polygon points="50,12 92,86 8,86" fill="currentColor"/>
+            <polygon points="50,40 76,86 24,86" fill="#0B2545"/>
+            <polygon points="50,52 66,86 34,86" fill="currentColor"/>
+          </svg>
+          <div className="impact-side-h">{t.side.h}</div>
+          <div className="impact-side-d">{t.side.d}</div>
+        </div>
+      </div>
+      <div className="note" style={{maxWidth: 1300}}>{t.note}</div>
+    </section>
+  );
+}
+
+// ---------- 15 QUOTE ----------
+function QuoteSlide({ c, num, total }) {
+  const t = c.s15;
+  return (
+    <section data-screen-label="15 Final Thought" className="slide quote-slide dark-slide">
+      <SlideChrome num={num} total={total} label="A FINAL THOUGHT" />
+      <div className="quote-mark">"</div>
+      <div className="quote-text">{t.quote}</div>
+      <div className="quote-after">
+        {t.after}<br/>
+        <strong>{t.after2}</strong>
+      </div>
+    </section>
+  );
+}
+
+// ---------- 16 CTA ----------
+function CTASlide({ c, num, total }) {
+  const t = c.s16;
+  const ICN = {
+    email: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 6h16v12H4z M4 6l8 7 8-7"/></svg>,
+    web: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>,
+    cal: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>,
+  };
+  return (
+    <section data-screen-label="16 CTA" className="slide cta-slide">
+      <SlideChrome num={num} total={total} label="LET'S TALK" />
+      <TriangleBg size={500} bottom="-100" left="-100" opacity={0.05} />
+      <div>
+        <div className="eyebrow">{t.eyebrow}</div>
+        <MultiTitle text={t.title} className="h-display" />
+        <p className="body-lg" style={{marginTop: 28, maxWidth: 720}}>{t.lede}</p>
+        <div className="tagline">{t.tagline}</div>
+        <div style={{marginTop: 20}}>
+          <LogoMark size={56} withWordmark={true} />
+        </div>
+      </div>
+      <div className="cta-card">
+        <div className="cta-h">CONTACT</div>
+        {t.contacts.map((cnt, i) => (
+          <div key={i} className="cta-row">
+            <div className="icn">{ICN[cnt.type]}</div>
+            <div>{cnt.v}</div>
+          </div>
+        ))}
+        <div className="cta-button">
+          {t.cta}
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+window.Slides = {
+  CoverSlide, KuwaitMomentSlide, RealitySlide, WhoSlide, HowSlide, IndustrySlide,
+  WhySlide, RoadmapSlide, ImpactSlide, QuoteSlide, CTASlide,
+};
+
+  </script>
+  <script type="text/babel">
+// App: orchestrates lang/theme + renders the deck
+const { CoverSlide, KuwaitMomentSlide, RealitySlide, WhoSlide, HowSlide, IndustrySlide,
+        WhySlide, RoadmapSlide, ImpactSlide, QuoteSlide, CTASlide } = window.Slides;
+
+function Deck() {
+  const [lang, setLang] = React.useState(() => localStorage.getItem('aug-lang') || 'en');
+  const [theme, setTheme] = React.useState(() => localStorage.getItem('aug-theme') || 'light');
+
+  React.useEffect(() => {
+    document.documentElement.setAttribute('data-lang', lang);
+    document.documentElement.setAttribute('lang', lang);
+    window.__lang = lang;
+    localStorage.setItem('aug-lang', lang);
+  }, [lang]);
+
+  React.useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('aug-theme', theme);
+  }, [theme]);
+
+  React.useEffect(() => {
+    const enBtn = document.querySelector('[data-lang-btn="en"]');
+    const arBtn = document.querySelector('[data-lang-btn="ar"]');
+    const themeBtn = document.getElementById('themeToggle');
+    const onEn = () => setLang('en');
+    const onAr = () => setLang('ar');
+    const onTheme = () => setTheme(t => t === 'light' ? 'dark' : 'light');
+    enBtn && enBtn.addEventListener('click', onEn);
+    arBtn && arBtn.addEventListener('click', onAr);
+    themeBtn && themeBtn.addEventListener('click', onTheme);
+    return () => {
+      enBtn && enBtn.removeEventListener('click', onEn);
+      arBtn && arBtn.removeEventListener('click', onAr);
+      themeBtn && themeBtn.removeEventListener('click', onTheme);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    document.querySelectorAll('[data-lang-btn]').forEach(b => {
+      b.classList.toggle('active', b.getAttribute('data-lang-btn') === lang);
+    });
+  }, [lang]);
+
+  const c = window.CONTENT[lang];
+  const total = 16;
+
+  return (
+    <React.Fragment>
+      <CoverSlide c={c} num={1} total={total} />
+      <KuwaitMomentSlide c={c} num={2} total={total} />
+      <RealitySlide c={c} num={3} total={total} />
+      <WhoSlide c={c} num={4} total={total} />
+      <HowSlide c={c} num={5} total={total} />
+      <IndustrySlide c={c} num={6} total={total} key_="restaurants" label="Restaurants" />
+      <IndustrySlide c={c} num={7} total={total} key_="clinics" label="Clinics" />
+      <IndustrySlide c={c} num={8} total={total} key_="healthcare" label="Healthcare" />
+      <IndustrySlide c={c} num={9} total={total} key_="manufacturing" label="Manufacturing" />
+      <IndustrySlide c={c} num={10} total={total} key_="logistics" label="Logistics" />
+      <IndustrySlide c={c} num={11} total={total} key_="realestate" label="Real Estate" />
+      <WhySlide c={c} num={12} total={total} />
+      <RoadmapSlide c={c} num={13} total={total} />
+      <ImpactSlide c={c} num={14} total={total} />
+      <QuoteSlide c={c} num={15} total={total} />
+      <CTASlide c={c} num={16} total={total} />
+    </React.Fragment>
+  );
+}
+
+const stage = document.querySelector('deck-stage');
+const root = ReactDOM.createRoot(stage);
+root.render(<Deck />);
+
+  </script>
+</body>
+</html>
